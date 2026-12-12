@@ -425,6 +425,8 @@ const embed: EmbedStatus = {
   running: false,
 };
 let closeToTray = false;
+// Settings uses the same native preference and lease surface as the shipped updater.
+let automaticUpdates = params.has("automaticUpdates");
 // Settings > General > Terminal: `terminals=one` is a Mac with only Terminal.app (the row
 // is hidden); the default has Ghostty and iTerm2 too.
 let cliTerminal: string | null = null;
@@ -2272,7 +2274,7 @@ const handlers: Record<string, Handler> = {
     if (SCENARIO.update === "fail") {
       return Promise.reject(
         new Error(
-          "error sending request for url (https://github.com/BetaBots-LLC/callimachus/releases/latest/download/latest.json)",
+          "error sending request for url (https://github.com/balakumardev/callimachus/releases/latest/download/latest.json)",
         ),
       );
     }
@@ -2299,6 +2301,13 @@ const handlers: Record<string, Handler> = {
     return 8; // rid of the downloaded bytes
   },
   "plugin:updater|install": () => sleep(400).then(ok),
+  automatic_updates: () => ({ enabled: automaticUpdates, supported: true }),
+  set_automatic_updates: (a) => {
+    automaticUpdates = Boolean(a.on);
+    return null;
+  },
+  prepare_update: () => 1,
+  finish_update: ok,
 
   // Splash / telemetry ------------------------------------------------------
   set_complete: ok,

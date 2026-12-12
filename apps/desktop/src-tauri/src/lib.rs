@@ -3,7 +3,7 @@
 // resolve here as before and `callimachus_lib::cli_core` keeps working for main.rs.
 #[macro_use]
 extern crate callimachus_core;
-use callimachus_core::jobs::{self, lock_anyhow, short_error, JobFlags};
+use callimachus_core::jobs::{self, lock_anyhow, JobFlags};
 pub use callimachus_core::{
     agent, applog, backup, cleanup, cli_core, context, cost, db, embed, error, export, gitlink,
     indexer, integration, issues, jobclock, knowledge, ledger, locks, mcp_server, memtrim,
@@ -11,6 +11,8 @@ pub use callimachus_core::{
     snapshot, today, AskPrep, AskSource,
 };
 use callimachus_core::{is_keyless, resolve_synth};
+// Scheduled launches and the visible app share one native signed updater.
+mod native_updater;
 // Opt-in analytics, GUI only: constructed in `run()` and nowhere else (see its module docs).
 pub mod telemetry;
 
@@ -123,13 +125,48 @@ struct EditOrder(tokio::sync::Mutex<()>);
 struct SetupState(Mutex<SetupFlags>);
 #[derive(Default)]
 struct SetupFlags {
+    background: bool,
     frontend: bool,
     backend: bool,
-    /// Set once the splash closed and main was shown, so later calls (the frontend's own
-    /// fallback timer, the backend backstop) are no-ops.
+    /// Set once startup finished (main stays hidden for background launches), so fallbacks are no-ops.
     revealed: bool,
     /// When [`show_splash`] put the splash up, for [`SPLASH_MIN_VISIBLE`].
     splash_shown: Option<std::time::Instant>,
+}
+
+impl SetupFlags {
+    /// Background launches load the normal app without asking it to reveal either window.
+    fn new(background: bool) -> Self {
+        Self {
+            background,
+            ..Self::default()
+        }
+    }
+
+    /// Even a slow migration must stay invisible when launchd starts the app.
+    fn allows_splash(&self) -> bool {
+        !self.background && !self.revealed && self.splash_shown.is_none()
+    }
+
+    /// Readiness is unchanged; the returned choice only controls whether main is shown.
+    fn complete(&mut self, task: &str) -> Option<bool> {
+        match task {
+            "frontend" => self.frontend = true,
+            "backend" => self.backend = true,
+            _ => {}
+        }
+        if !self.frontend || !self.backend || self.revealed {
+            return None;
+        }
+        self.revealed = true;
+        Some(!self.background)
+    }
+
+    /// A deliberate Dock/tray reopen restores the ordinary foreground startup path.
+    fn request_foreground(&mut self) -> bool {
+        self.background = false;
+        self.revealed
+    }
 }
 
 /// How long after the main window is created the backend reveals it even if the frontend
@@ -167,7 +204,7 @@ fn show_splash(app: &AppHandle) {
     let Ok(mut flags) = state.0.lock() else {
         return;
     };
-    if flags.revealed || flags.splash_shown.is_some() {
+    if !flags.allows_splash() {
         return;
     }
     if let Some(splash) = app.get_webview_window("splashscreen") {
@@ -180,34 +217,28 @@ fn show_splash(app: &AppHandle) {
 /// window and reveal the main window, once the splash (if it appeared) has been up for
 /// [`SPLASH_MIN_VISIBLE`]. Idempotent.
 fn complete_setup(app: &AppHandle, task: &str) {
-    let (reveal, shown) = {
+    let (show_main, shown) = {
         let Some(state) = app.try_state::<SetupState>() else {
             return;
         };
         let Ok(mut flags) = state.0.lock() else {
             return;
         };
-        match task {
-            "frontend" => flags.frontend = true,
-            "backend" => flags.backend = true,
-            _ => {}
-        }
-        let ready = flags.frontend && flags.backend && !flags.revealed;
-        if ready {
-            flags.revealed = true;
-        }
-        (ready, flags.splash_shown)
+        // A scheduled launch completes normally but leaves both windows hidden.
+        (flags.complete(task), flags.splash_shown)
     };
-    if !reveal {
+    let Some(show_main) = show_main else {
         return;
-    }
-    let finish = |app: &AppHandle| {
+    };
+    let finish = move |app: &AppHandle| {
         if let Some(splash) = app.get_webview_window("splashscreen") {
             let _ = splash.close();
         }
-        if let Some(main) = app.get_webview_window("main") {
-            let _ = main.show();
-            let _ = main.set_focus();
+        if show_main {
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.show();
+                let _ = main.set_focus();
+            }
         }
     };
     let hold = splash_hold(shown, std::time::Instant::now());
@@ -1464,15 +1495,23 @@ async fn distill_thread(
     pool: tauri::State<'_, db::ReadPool>,
     thread_id: i64,
 ) -> AppResult<knowledge::ThreadKnowledge> {
+    // Single-thread distillation is paid work too, even though it has no project job flag.
+    let _activity = app
+        .state::<native_updater::UpdateState>()
+        .activity
+        .enter()?;
     // Resolve engine, pack the transcript and list the project's existing memory (the refs
     // the model may link to) on a read connection.
-    let (provider, model, key, base_url, input) = read_blocking(&pool, move |conn| {
-        let (provider, model, key, base_url) = resolve_distill_engine(conn)?;
-        let input = agent::DistillInput::load(conn, thread_id, context::DEFAULT_BUDGET_CHARS)?
-            .ok_or_else(|| anyhow::anyhow!("thread {thread_id} not found"))?;
-        Ok((provider, model, key, base_url, input))
-    })
-    .await?;
+    let (provider, model, key, base_url, input, attempt_source) =
+        read_blocking(&pool, move |conn| {
+            let (provider, model, _key, base_url) = resolve_distill_engine(conn)?;
+            // Single-thread errors must refer to the credential sent, not a later corrected file.
+            let (attempt_source, key) = knowledge::retry::AttemptSource::resolve(conn, &provider)?;
+            let input = agent::DistillInput::load(conn, thread_id, context::DEFAULT_BUDGET_CHARS)?
+                .ok_or_else(|| anyhow::anyhow!("thread {thread_id} not found"))?;
+            Ok((provider, model, key, base_url, input, attempt_source))
+        })
+        .await?;
 
     let outcome = agent::distill(
         &provider,
@@ -1503,7 +1542,7 @@ async fn distill_thread(
             }
             Err(e) => {
                 let conn = lock_anyhow(&db)?;
-                knowledge::set_error(&conn, thread_id, &short_error(&e))?;
+                knowledge::set_attempt_error(&conn, thread_id, &e, &attempt_source)?;
                 Err(e)
             }
         }
@@ -1702,9 +1741,15 @@ struct Conflict {
 /// goes with its date, and decisions a supersede already settled are left out.
 #[tauri::command]
 async fn detect_conflicts(
+    app: AppHandle,
     pool: tauri::State<'_, db::ReadPool>,
     project: String,
 ) -> AppResult<Vec<Conflict>> {
+    // Conflict review must finish before either updater can restart the app.
+    let _activity = app
+        .state::<native_updater::UpdateState>()
+        .activity
+        .enter()?;
     let (provider, model, key, base_url, decisions) = read_blocking(&pool, move |conn| {
         let (provider, model, key, base_url) = resolve_distill_engine(conn)?;
         let decisions = knowledge::project_decisions_dated(conn, &project)?;
@@ -1839,9 +1884,28 @@ fn format_memory_notes(m: &knowledge::ProjectMemory) -> String {
 /// LLM-synthesized orientation brief from a project's aggregated facts. Needs distillation
 /// enabled (it reuses the distill engine). Returns "" if there are no facts yet.
 #[tauri::command]
-async fn project_brief(pool: tauri::State<'_, db::ReadPool>, project: String) -> AppResult<String> {
+async fn project_brief(
+    app: AppHandle,
+    pool: tauri::State<'_, db::ReadPool>,
+    project: String,
+) -> AppResult<String> {
+    project_brief_with_activity(
+        &pool,
+        &app.state::<native_updater::UpdateState>().activity,
+        project,
+    )
+    .await
+}
+
+/// The project brief holds its install lease through credential lookup and completion.
+async fn project_brief_with_activity(
+    pool: &db::ReadPool,
+    activity: &native_updater::UpdateActivity,
+    project: String,
+) -> AppResult<String> {
+    let _lease = activity.enter()?;
     let key_project = project.clone();
-    let (provider, model, key, base_url, notes) = read_blocking(&pool, move |conn| {
+    let (provider, model, key, base_url, notes) = read_blocking(pool, move |conn| {
         let (provider, model, key, base_url) = resolve_distill_engine(conn)?;
         let mem = knowledge::get_project_memory_facts(conn, &key_project, 80)?;
         Ok((provider, model, key, base_url, format_memory_notes(&mem)))
@@ -1867,12 +1931,30 @@ async fn project_brief(pool: tauri::State<'_, db::ReadPool>, project: String) ->
 /// dislikes ..."), while this file sits in the repo where it can be committed and pushed.
 #[tauri::command]
 async fn write_project_memory_file(
+    app: AppHandle,
     pool: tauri::State<'_, db::ReadPool>,
     project: String,
     with_brief: bool,
 ) -> AppResult<String> {
+    write_project_memory_with_activity(
+        &pool,
+        &app.state::<native_updater::UpdateState>().activity,
+        project,
+        with_brief,
+    )
+    .await
+}
+
+/// A memory brief and its final write use one generation lifetime for idle installation.
+async fn write_project_memory_with_activity(
+    pool: &db::ReadPool,
+    activity: &native_updater::UpdateActivity,
+    project: String,
+    with_brief: bool,
+) -> AppResult<String> {
+    let _lease = activity.enter()?;
     let key_project = project.clone();
-    let (mem, engine) = read_blocking(&pool, move |conn| {
+    let (mem, engine) = read_blocking(pool, move |conn| {
         let mem = knowledge::get_project_memory_excluding(
             conn,
             &key_project,
@@ -2099,6 +2181,11 @@ struct AskAnswer {
 /// whole thread).
 #[tauri::command]
 async fn ask_history(app: AppHandle, question: String) -> AppResult<AskAnswer> {
+    // Ask does not use ChatGeneration's slot, so it needs the shared native idle lease.
+    let _activity = app
+        .state::<native_updater::UpdateState>()
+        .activity
+        .enter()?;
     let q = question.trim().to_string();
     if q.is_empty() {
         return Err(anyhow::anyhow!("ask needs a question").into());
@@ -2286,6 +2373,11 @@ async fn send_chat(
     base_url: Option<String>,
     messages: Vec<agent::ChatMessage>,
 ) -> AppResult<String> {
+    // Cover setup, streaming, tool approvals and persistence, not only the chat token slot.
+    let _activity = app
+        .state::<native_updater::UpdateState>()
+        .activity
+        .enter()?;
     // Keyed providers must inherit their saved proxy even when the picker omits base_url.
     let p = provider.clone();
     let base_url = read_blocking(&pool, move |conn| {
@@ -2405,8 +2497,14 @@ fn cancel_chat(
 }
 
 #[tauri::command]
-async fn set_api_key(provider: String, key: String) -> AppResult<()> {
-    blocking(move || secrets::set_key(&provider, &key)).await
+async fn set_api_key(app: AppHandle, provider: String, key: String) -> AppResult<()> {
+    let selected_provider = provider.clone();
+    blocking(move || secrets::set_key(&provider, &key)).await?;
+    // Only a successful explicit save wakes authentication retries; no credential enters SQLite.
+    write_blocking(&app, move |conn| {
+        knowledge::retry::record_credential_correction(conn, &selected_provider)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2567,6 +2665,11 @@ async fn synthesize_export(
     provider: Option<String>,
     model: Option<String>,
 ) -> AppResult<String> {
+    // Export synthesis holds its lease through both the LLM reply and note write.
+    let _activity = app
+        .state::<native_updater::UpdateState>()
+        .activity
+        .enter()?;
     // Pull detail + packed transcript (and the keychain key) on the blocking pool; the
     // connection is returned before the network call.
     let (provider, model, detail, packed, base_url, key) = read_blocking(&pool, move |conn| {
@@ -3330,6 +3433,12 @@ static TRAY_GEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Show + focus the main window (used to restore it from the tray).
 fn reveal_main_window(app: &AppHandle) {
+    // A deliberate tray action also opts this launch back into ordinary foreground behavior.
+    if let Some(state) = app.try_state::<SetupState>() {
+        if let Ok(mut flags) = state.0.lock() {
+            flags.request_foreground();
+        }
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
@@ -3345,7 +3454,7 @@ fn reveal_main_window(app: &AppHandle) {
 fn reopen_from_dock(app: &AppHandle) {
     let revealed = app
         .try_state::<SetupState>()
-        .is_none_or(|s| s.0.lock().map_or(true, |f| f.revealed));
+        .is_none_or(|s| s.0.lock().map_or(true, |mut f| f.request_foreground()));
     if revealed {
         reveal_main_window(app);
     } else {
@@ -3764,6 +3873,12 @@ fn set_splash_status(app: &AppHandle, text: &str) {
 /// Turn the splash window into a readable, closable error screen. No dialog plugin is
 /// bundled, so the message is rendered into the splash webview itself.
 fn show_startup_error(app: &AppHandle, kind: StartupFailure, e: &anyhow::Error) {
+    // A scheduled attempt must not reveal a migration/error screen over another app.
+    if background_launch(app) {
+        app_log!("[startup] background launch failed: {e:#}");
+        app.exit(1);
+        return;
+    }
     let db_path = db::default_index_path();
     let cx = StartupContext::gather(&kind, &db_path);
     let StartupScreen {
@@ -3944,7 +4059,8 @@ fn init_backend(app: &AppHandle) -> anyhow::Result<()> {
     // whether it ACTUALLY came up, so a failed tray never leaves the window
     // hideable-but-unrecoverable. The saved pref is left intact so it retries next
     // launch.
-    let tray_up = close_to_tray_on
+    // Hidden starts still provide Show/Quit without changing the user's close-to-tray choice.
+    let tray_up = (close_to_tray_on || background_launch(app))
         && match show_tray(app) {
             Ok(()) => true,
             Err(e) => {
@@ -3954,7 +4070,7 @@ fn init_backend(app: &AppHandle) -> anyhow::Result<()> {
         };
     app.state::<CloseToTray>()
         .0
-        .store(tray_up, Ordering::Relaxed);
+        .store(close_to_tray_on && tray_up, Ordering::Relaxed);
     Ok(())
 }
 
@@ -4059,6 +4175,9 @@ fn spawn_background_jobs(app: &AppHandle) {
 
     jobs::spawn_tool_output_compaction(&host(app));
 
+    // The same signed Tauri updater runs without a visible or actively scheduled webview.
+    native_updater::spawn(app);
+
     let app = app.clone();
     std::thread::spawn(move || {
         // Housekeeping first, so the distill catch-up below sees re-keyed projects. Own
@@ -4118,6 +4237,17 @@ struct GuiLock {
 }
 
 impl GuiLock {
+    /// A scheduled launch reserves gui.lock before opening the index or constructing Tauri.
+    fn background(index: &std::path::Path) -> std::io::Result<Option<Self>> {
+        match locks::acquire(index, locks::GUI_LOCK)? {
+            locks::Acquire::Acquired(lock) => Ok(Some(Self {
+                held: Mutex::new(Some(lock)),
+                owner: AtomicBool::new(true),
+            })),
+            locks::Acquire::Held(_) => Ok(None),
+        }
+    }
+
     /// Try to take gui.lock for `index`; returns whether this app now owns the index.
     fn take(&self, index: &std::path::Path) -> bool {
         if self.owner.load(Ordering::Relaxed) {
@@ -4323,6 +4453,28 @@ fn should_prefetch_model(has_vectors: bool, facts_pending: bool, model_cached: b
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_mode(false, GuiLock::default());
+}
+
+/// Scheduled launches never duplicate a live GUI or create/migrate an index without opt-in.
+pub fn run_background() {
+    let index = db::default_index_path();
+    let Ok(Some(gui)) = GuiLock::background(&index) else {
+        return;
+    };
+    if native_updater::background_enabled(&index) {
+        run_with_mode(true, gui);
+    }
+}
+
+/// Whether this launch is still hidden by request, rather than deliberately reopened by its user.
+fn background_launch(app: &AppHandle) -> bool {
+    app.try_state::<SetupState>()
+        .is_some_and(|state| state.0.lock().is_ok_and(|flags| flags.background))
+}
+
+/// Foreground and scheduled starts share the same backend, tray and updater engine.
+fn run_with_mode(background: bool, gui: GuiLock) {
     // Persistent log + panic hook first (GUI only), so even a failed startup leaves a
     // record next to the index.
     if let Some(dir) = db::default_index_path().parent() {
@@ -4343,17 +4495,18 @@ pub fn run() {
     }
 
     let app = builder
-        .setup(|app| {
+        .setup(move |app| {
             // Cheap state that commands, window events and the tray read. The database
             // state (Db, ReadPool, TelemetryState) is managed by the startup thread.
             app.manage(embed::Embedder::default());
             app.manage(JobFlags::default());
-            app.manage(SetupState::default());
+            app.manage(SetupState(Mutex::new(SetupFlags::new(background))));
             app.manage(ChatGeneration::default());
             app.manage(PendingApprovals::default());
             app.manage(CloseToTray::default());
-            app.manage(GuiLock::default());
+            app.manage(gui);
             app.manage(EditOrder::default());
+            app.manage(native_updater::UpdateState::default());
             let handle = app.handle().clone();
             std::thread::Builder::new()
                 .name("startup".into())
@@ -4503,6 +4656,10 @@ pub fn run() {
             detect_conflicts,
             get_close_to_tray,
             set_close_to_tray,
+            native_updater::automatic_updates,
+            native_updater::set_automatic_updates,
+            native_updater::prepare_update,
+            native_updater::finish_update,
             telemetry_state,
             set_telemetry,
             track_event,
@@ -4519,6 +4676,9 @@ pub fn run() {
             if let Some(t) = app.try_state::<telemetry::TelemetryState>() {
                 t.flush_blocking(telemetry::EXIT_FLUSH_TIMEOUT);
             }
+            // Tauri starts the replacement before process exit, so free its startup lock first.
+            native_updater::release_on_exit(app);
+            app.state::<GuiLock>().release();
         }
         // macOS: clicking the Dock icon while the window is hidden to the tray brings it
         // back (the app is still running, so there is no second launch to do it).
@@ -4534,6 +4694,54 @@ pub fn run() {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn background_startup_never_reveals_until_the_user_reopens_it() {
+        let mut flags = SetupFlags::new(true);
+        assert!(!flags.allows_splash());
+        assert_eq!(flags.complete("backend"), None);
+        assert_eq!(flags.complete("frontend"), Some(false));
+        assert_eq!(flags.complete("frontend"), None);
+        assert!(flags.request_foreground());
+        assert!(!flags.background);
+    }
+
+    #[test]
+    fn background_reopen_during_setup_restores_normal_foreground_readiness() {
+        let mut flags = SetupFlags::new(true);
+        assert!(!flags.request_foreground());
+        assert!(flags.allows_splash());
+        assert_eq!(flags.complete("frontend"), None);
+        assert_eq!(flags.complete("backend"), Some(true));
+        assert!(!flags.allows_splash());
+        let mut normal = SetupFlags::new(false);
+        assert!(normal.allows_splash());
+        assert_eq!(normal.complete("backend"), None);
+        assert_eq!(normal.complete("frontend"), Some(true));
+    }
+
+    #[test]
+    fn background_launch_claims_gui_lock_before_startup_and_skips_a_live_app() {
+        let dir = std::env::temp_dir()
+            .join("opencode")
+            .join(format!("callimachus-background-{}", uuid::Uuid::new_v4()));
+        db::create_private_dir(&dir).unwrap();
+        let index = dir.join("index.db");
+        let first = GuiLock::background(&index).unwrap().unwrap();
+        assert!(GuiLock::background(&index).unwrap().is_none());
+        assert!(
+            !index.exists(),
+            "the duplicate check must not open or migrate an index"
+        );
+        drop(first);
+        assert!(locks::wait_until_free(
+            &index,
+            locks::GUI_LOCK,
+            std::time::Duration::from_secs(5)
+        ));
+        assert!(GuiLock::background(&index).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn temp_db(tag: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("calli_startup_{tag}_{}.db", std::process::id()));

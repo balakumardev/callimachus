@@ -72,6 +72,12 @@ Specifically:
   (ollama.com) is a cloud provider like any other: picking it sends conversation
   content to Ollama's hosted service, keyed by your Ollama API key. Indexing,
   search, and embeddings are **always local** regardless of which engine you pick.
+  Opt-in automatic extraction retries (`knowledge.auto_retry`) wait 1, 5 and
+  30 minutes, with at most three retries per session per UTC day. Every automatic
+  attempt uses the same daily allowance; retries never reset or bypass it.
+  Authentication failures wait for a corrected credential source, without changing
+  providers. Retry state stores counters, file metadata and non-secret correction
+  markers, never token contents.
 - **Agents you connect.** The MCP server, the SessionStart hooks (Claude Code,
   and Codex, Gemini CLI, GitHub Copilot and Cursor when you turn theirs on), the optional
   proactive-recall and error-playbook hooks, and the managed `AGENTS.md` /
@@ -89,7 +95,12 @@ Specifically:
   inside the agent you installed.
 - **The update check.** At launch and periodically while it runs, the desktop app
   fetches the release manifest (`latest.json`) from GitHub Releases to see whether
-  a newer version exists, and downloads the update only when you accept it.
+  a newer version exists. Updates use the native Tauri updater and its signed-version
+  verification. Installation is manual by default; opting into automatic updates
+  permits downloads and an idle Callimachus restart without another approval.
+  The automatic path keeps the previous app for rollback and does not restore or
+  downgrade your index. On macOS, a scheduled hidden launch can run the same native
+  updater while the app is otherwise quit; it does not restart coding apps or accounts.
   GitHub sees an ordinary download request (your IP address and the app's user
   agent), nothing about your data.
 - **The embedding-model download.** The desktop app downloads the small

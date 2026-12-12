@@ -13,6 +13,8 @@ pub mod harvest;
 pub mod identity;
 pub mod priority;
 pub mod repo_memory;
+// Bounded, opt-in recovery of failed extractions within the existing daily allowance.
+pub mod retry;
 pub mod truth;
 // SessionStart memory: facts naming the files the latest sessions edited go first.
 pub mod working_set;
@@ -1678,6 +1680,8 @@ pub fn store_distilled(
             knowledge_msg_count = distillable_count, knowledge_error = NULL WHERE id = ?1",
         params![thread_id, now],
     )?;
+    // A success cancels pending retries without erasing the session's daily retry count.
+    retry::succeeded(&tx, thread_id)?;
     tx.commit()?;
     Ok(())
 }
@@ -1690,10 +1694,59 @@ fn distilled_key(text: &str) -> String {
 /// Record a distillation failure so the UI can show it and lazy-on-open won't retry it
 /// in a loop (a manual re-distill clears it). Leaves knowledge_extracted = 0.
 pub fn set_error(conn: &Connection, thread_id: i64, err: &str) -> Result<()> {
+    set_error_at(
+        conn,
+        thread_id,
+        err,
+        chrono::Utc::now().timestamp(),
+        None,
+        None,
+    )
+}
+
+/// GUI and batch failures share the credential source captured before their network request.
+pub fn set_attempt_error(
+    conn: &Connection,
+    thread_id: i64,
+    error: &anyhow::Error,
+    source: &retry::AttemptSource,
+) -> Result<()> {
+    let short = crate::jobs::short_error(error);
+    let reason = format!("{error:#}");
+    set_error_at(
+        conn,
+        thread_id,
+        &short,
+        chrono::Utc::now().timestamp(),
+        Some(source),
+        Some(&reason),
+    )
+}
+
+/// Preserve the attempt's credential revision and clock when scheduling a bounded recovery.
+pub(crate) fn set_error_at(
+    conn: &Connection,
+    thread_id: i64,
+    err: &str,
+    now: i64,
+    source: Option<&retry::AttemptSource>,
+    reason: Option<&str>,
+) -> Result<()> {
+    // Failure text and retry metadata commit together, also when a caller already owns a transaction.
+    let tx = conn
+        .is_autocommit()
+        .then(|| {
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        })
+        .transpose()?;
     conn.execute(
         "UPDATE threads SET knowledge_error = ?2 WHERE id = ?1",
         params![thread_id, err],
     )?;
+    retry::record_failure_with_source(conn, thread_id, reason.unwrap_or(err), now, source)?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -3342,11 +3395,19 @@ pub fn auto_distill_remaining_today(conn: &Connection, now: i64) -> Result<i64> 
 /// allowance immediately, so a cancelled run errs on the side of spending less. Returns an
 /// empty list once the day's allowance is used up, which ends the auto-distill drain.
 pub fn auto_distill_worklist(conn: &Connection, batch: i64, now: i64) -> Result<Vec<i64>> {
+    // Retry reservations and quota accounting must be atomic across concurrent processes.
+    let tx = conn
+        .is_autocommit()
+        .then(|| {
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        })
+        .transpose()?;
     let take = batch.min(auto_distill_remaining_today(conn, now)?);
     if take <= 0 {
         return Ok(Vec::new());
     }
-    let mut ids = priority::take_priority(conn, take, now)?;
+    let mut ids = retry::take_due(conn, take, now)?;
+    ids.extend(priority::take_priority(conn, take - ids.len() as i64, now)?);
     let room = take - ids.len() as i64;
     if room > 0 {
         let since = now - AUTO_DISTILL_RECENT_DAYS * 86_400;
@@ -3360,6 +3421,9 @@ pub fn auto_distill_worklist(conn: &Connection, batch: i64, now: i64) -> Result<
         let used = auto_distill_used_today(conn, now)? + ids.len() as i64;
         app_config::put(conn, "knowledge.auto_distill_day", &utc_day(now))?;
         app_config::put(conn, "knowledge.auto_distill_used", &used.to_string())?;
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
     }
     Ok(ids)
 }
@@ -6536,6 +6600,41 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(auto_distill_daily_cap(&conn).unwrap(), 100);
+    }
+
+    #[test]
+    fn opted_in_auto_retry_requeues_a_temporary_failure_without_resetting_the_daily_cap() {
+        let mut conn = temp_db();
+        let tid = seed_thread(
+            &mut conn,
+            "retry-timeout",
+            "/proj/retry",
+            false,
+            &["a", "b", "c", "d"],
+        );
+        let now = 1_800_000_000;
+        conn.execute(
+            "UPDATE threads SET updated_at=?1 WHERE id=?2",
+            params![now - 3600, tid],
+        )
+        .unwrap();
+        app_config::put_flag(&conn, "knowledge.auto_retry", true).unwrap();
+        set_auto_distill_daily_cap(&conn, 2).unwrap();
+        assert_eq!(auto_distill_worklist(&conn, 25, now).unwrap(), vec![tid]);
+        set_error_at(&conn, tid, "request timed out", now, None, None).unwrap();
+        assert!(auto_distill_worklist(&conn, 25, now + 30)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            auto_distill_worklist(&conn, 25, now + 120).unwrap(),
+            vec![tid],
+            "temporary failures must not be excluded forever"
+        );
+        assert_eq!(
+            auto_distill_remaining_today(&conn, now + 120).unwrap(),
+            0,
+            "a retry spends the same allowance as the first attempt"
+        );
     }
 
     /// A session still in progress is left alone until it has been idle for

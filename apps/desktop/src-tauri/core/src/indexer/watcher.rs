@@ -672,13 +672,17 @@ fn has_threads(conn: &Connection) -> bool {
 /// job or a distill running loses nothing: those kick again when they end.
 fn auto_distill_idle_tick(host: &Host, conn: &Connection, armed: &mut Option<i64>) {
     let now = chrono::Utc::now().timestamp();
+    // The same minute tick wakes persisted retry deadlines, including after quota/day rollover.
+    let on = crate::knowledge::get_config(conn).is_ok_and(|c| c.enabled && c.auto_distill);
+    if on && crate::knowledge::retry::has_due(conn, now).unwrap_or(false) {
+        jobs::auto_distill_kick(host);
+    }
     if armed.is_some_and(|at| at > now) {
         return;
     }
     if armed.take().is_some() {
         jobs::auto_distill_kick(host);
     }
-    let on = crate::knowledge::get_config(conn).is_ok_and(|c| c.enabled && c.auto_distill);
     if on {
         *armed = crate::knowledge::auto_distill_next_idle_at(conn, now)
             .ok()

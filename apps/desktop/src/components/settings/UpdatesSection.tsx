@@ -1,9 +1,14 @@
 import { ArrowDownToLine, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { useId } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { Markdown } from "../LazyMarkdown";
+import { api } from "../../lib/api";
+import { errorText } from "../../lib/toast";
 import { IS_WINDOWS } from "../../lib/platform";
 import { RELEASES_URL, releaseUrl, useUpdater } from "../../store/updater";
 import { InlineError, Note, SectionHeader, SettingRow, SettingsGroup } from "./shared";
@@ -39,6 +44,14 @@ function openExternal(url: string) {
 
 /** Version, check, install: the whole update flow on one screen. State lives in store/updater. */
 export function UpdatesSection() {
+  // The native task and scheduled hidden launches read this same opt-in flag from SQLite.
+  const automaticId = useId();
+  const queryClient = useQueryClient();
+  const automatic = useQuery({ queryKey: ["automatic_updates"], queryFn: api.automaticUpdates });
+  const chooseAutomatic = useMutation({
+    mutationFn: api.setAutomaticUpdates,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["automatic_updates"] }),
+  });
   const status = useUpdater((s) => s.status);
   const currentVersion = useUpdater((s) => s.currentVersion);
   const update = useUpdater((s) => s.update);
@@ -67,7 +80,7 @@ export function UpdatesSection() {
     <>
       <SectionHeader
         title="Updates"
-        description="New releases are downloaded from GitHub and verified against the app's signing key before anything is installed. Nothing installs until you say so."
+        description="New releases are downloaded from GitHub and verified against the app's signing key before anything is installed. Automatic installation is optional."
       >
         <Button
           size="sm"
@@ -81,6 +94,33 @@ export function UpdatesSection() {
       </SectionHeader>
 
       <div className="space-y-8">
+        <SettingsGroup title="Automatic updates">
+          <SettingRow
+            htmlFor={automaticId}
+            title="Automatically install signed fork updates"
+            description="Check every 3 hours. Install and restart only Callimachus when its window is hidden or minimized and its jobs are idle. Keep the previous app for rollback."
+            control={
+              <Switch
+                id={automaticId}
+                checked={!!automatic.data?.enabled}
+                disabled={
+                  automatic.isPending ||
+                  automatic.isError ||
+                  chooseAutomatic.isPending ||
+                  (!automatic.data?.supported && !automatic.data?.enabled)
+                }
+                onCheckedChange={(on) => chooseAutomatic.mutate(on)}
+              />
+            }
+          >
+            {automatic.data && !automatic.data.supported && (
+              <Note>Available only in the signed maintained-fork macOS build.</Note>
+            )}
+            {(automatic.error || chooseAutomatic.error) && (
+              <InlineError>{errorText(automatic.error ?? chooseAutomatic.error)}</InlineError>
+            )}
+          </SettingRow>
+        </SettingsGroup>
         <SettingsGroup aria-label="Version">
           <SettingRow
             title={

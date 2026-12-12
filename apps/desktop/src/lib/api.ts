@@ -1078,6 +1078,11 @@ export const api = {
   setCliTerminal: (id: string | null) => invoke<void>("set_cli_terminal", { id }),
   getCloseToTray: () => invoke<boolean>("get_close_to_tray"),
   setCloseToTray: (on: boolean) => invoke<void>("set_close_to_tray", { on }),
+  // Native automatic updates and manual installs share one persisted policy and idle lease.
+  automaticUpdates: () => invoke<{ enabled: boolean; supported: boolean }>("automatic_updates"),
+  setAutomaticUpdates: (on: boolean) => invoke<void>("set_automatic_updates", { on }),
+  prepareUpdate: () => invoke<number>("prepare_update"),
+  finishUpdate: (token: number) => invoke<void>("finish_update", { token }),
   findPriorWork: (query: string, opts?: { project?: string; limit?: number }) =>
     invoke<PriorWork[]>("find_prior_work", {
       query,

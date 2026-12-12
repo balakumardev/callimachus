@@ -1965,12 +1965,15 @@ mod tests {
         const EGRESS: &[(&str, &str)] = &[
             ("src/telemetry.rs", "reqwest::"),
             ("src/lib.rs", "tauri_plugin_updater"),
+            // This helper uses the same configured native updater, not another HTTP client.
+            ("src/native_updater.rs", "tauri_plugin_updater"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let files = [
             "src/lib.rs",
             "src/main.rs",
             "src/telemetry.rs",
+            "src/native_updater.rs",
             "standalone/src/cli.rs",
             "standalone/src/mcp.rs",
         ];

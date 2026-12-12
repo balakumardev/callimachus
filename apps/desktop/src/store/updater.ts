@@ -9,12 +9,13 @@
 // or a dev build with no signed artifacts). A manual check (Settings, command palette)
 // always runs, even while a background check is in flight, and is answered by the Updates
 // section itself: "up to date", the release, or the failure reason, in place. Install is
-// gated behind a click: a restart is disruptive.
+// normally gated behind a click; the opt-in native updater separately installs only while idle.
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
+import { api } from "../lib/api";
 import { flushTelemetry, track } from "../lib/telemetry";
 import { errorText, notify } from "../lib/toast";
 import { useUi } from "./ui";
@@ -63,7 +64,8 @@ const RETRY_AFTER_FAILURE_MS = 5 * 60_000;
 /** A manual check that answers in 80 ms reads as "did it even run?"; hold the state briefly. */
 const MANUAL_CHECK_MIN_MS = 600;
 /** Where "What's new" and "All releases" go. */
-export const RELEASES_URL = "https://github.com/BetaBots-LLC/callimachus/releases";
+// Update links follow the maintained fork, matching this build's signed updater endpoint.
+export const RELEASES_URL = "https://github.com/balakumardev/callimachus/releases";
 export const releaseUrl = (version: string) => `${RELEASES_URL}/tag/v${version}`;
 /** The one toast about the pending release; updated in place as the install proceeds. */
 const UPDATE_TOAST_ID = "app-update";
@@ -256,6 +258,7 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
     }
     let contentLength = 0;
     let downloaded = 0;
+    let lease: number | undefined;
     try {
       await h.download((event) => {
         switch (event.event) {
@@ -279,6 +282,8 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
             break;
         }
       });
+      // Reserve only the install, so a slow download never holds the index writer or LLMs.
+      lease = await api.prepareUpdate();
       set({ status: "installing", pct: 100 });
       if (toastOpen) {
         notify.update(UPDATE_TOAST_ID, {
@@ -294,6 +299,8 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
       await flushTelemetry();
       await h.install();
     } catch (e) {
+      // A failed attempt must not leave native jobs or the automatic updater reserved.
+      if (lease !== undefined) await api.finishUpdate(lease).catch(console.error);
       console.error("update failed:", e);
       track("error_shown", { kind: "update_failed" });
       const reason = errorText(e);
@@ -320,6 +327,8 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
     try {
       await relaunch();
     } catch (e) {
+      // The bundle is installed, but a failed relaunch must release this process's lease.
+      if (lease !== undefined) await api.finishUpdate(lease).catch(console.error);
       console.error("relaunch failed:", e);
       set({ status: "installed", error: null });
       const description = "Quit and reopen Callimachus to finish the update.";

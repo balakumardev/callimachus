@@ -2141,10 +2141,7 @@ const AUTO_DISTILL_BATCH: i64 = 25;
 /// memory fills in. Paced + cancellable; yields to a reindex / embed build if one starts.
 /// Emits distill:progress / distill:done.
 pub fn distill_project(host: &Host, project: String) {
-    if writer_job_running(host.flags()) {
-        return; // a reindex / embed build / VACUUM is writing: start later
-    }
-    let Some(job) = JobGuard::try_acquire(&host.flags().distill.0) else {
+    let Some(job) = claim_project_distill(host.flags(), &db::default_index_path()) else {
         return; // already running
     };
     // The guard moves into the task: tokio drops a panicked task's future, which clears it.
@@ -2178,6 +2175,15 @@ pub fn distill_project(host: &Host, project: String) {
         shrink_writer(&*host);
         emit(&*host, "distill:done", &());
     }));
+}
+
+/// Project cancellation stops between threads without making its in-flight request idle.
+fn claim_project_distill(flags: &JobFlags, index: &std::path::Path) -> Option<JobGuard> {
+    if writer_job_running(flags) {
+        return None;
+    }
+    let job = JobGuard::try_acquire(&flags.distill.0)?;
+    take_auto_distill_lock(job, index, false)
 }
 
 /// Distill a worklist of thread ids with the resolved engine. Paced (so a cloud provider
@@ -2218,7 +2224,7 @@ async fn run_distill_counted(
     let pool = host
         .readers()
         .ok_or_else(|| anyhow::anyhow!("the index is not open yet"))?;
-    let (provider, model, key, base_url) =
+    let (provider, model, _key, base_url) =
         read_blocking(pool, crate::resolve_distill_engine).await?;
     let total = ids.len() as i64;
     emit(
@@ -2234,11 +2240,20 @@ async fn run_distill_counted(
         }
         // The existing memory is listed per thread, just before its call: a backlog distills
         // newest first, so each thread sees what the ones before it just wrote.
-        let input = read_blocking(pool, move |conn| {
-            agent::DistillInput::load(conn, tid, context::DEFAULT_BUDGET_CHARS)
+        let selected_provider = provider.clone();
+        let prepared = read_blocking(pool, move |conn| {
+            let Some(input) = agent::DistillInput::load(conn, tid, context::DEFAULT_BUDGET_CHARS)?
+            else {
+                return Ok(None);
+            };
+            // Capture the source before reading each key so in-flight corrections remain visible.
+            let (source, key) = knowledge::retry::AttemptSource::resolve(conn, &selected_provider)?;
+            Ok(Some((input, source, key)))
         })
         .await?;
-        let Some(input) = input else { continue };
+        let Some((input, attempt_source, key)) = prepared else {
+            continue;
+        };
         let outcome = agent::distill(
             &provider,
             &model,
@@ -2272,7 +2287,7 @@ async fn run_distill_counted(
                     Err(e) => {
                         let msg = short_error(&e);
                         let conn = lock_anyhow(db)?;
-                        let _ = knowledge::set_error(&conn, tid, &msg);
+                        let _ = knowledge::set_attempt_error(&conn, tid, &e, &attempt_source);
                         Ok(Err(msg))
                     }
                 }
@@ -2317,12 +2332,17 @@ fn claim_auto_distill_round(host: &dyn JobHost) -> Option<(JobGuard, Vec<i64>)> 
     // so a kick that only then found a distill running (a manual "Build memory", an auto
     // batch in flight) burned up to a batch of the daily cap without distilling anything.
     let job = JobGuard::try_acquire(&host.flags().distill.0)?; // a distill is already running
+    let job = take_auto_distill_lock(job, &db::default_index_path(), !host.kicks_auto_distill())?;
     let ids = (|| {
         let db = host.writer()?;
         let conn = db::lock_conn(&db.0);
         let cfg = knowledge::get_config(&conn).ok()?;
         if !cfg.enabled || !cfg.auto_distill {
             return None;
+        }
+        // An invalid local credential waits for correction instead of consuming retry slots.
+        if knowledge::app_config::get_flag(&conn, knowledge::retry::ENABLED_KEY).ok()? {
+            crate::resolve_distill_engine(&conn).ok()?;
         }
         // The writer lock is required: this reserves today's allowance in app_config.
         knowledge::auto_distill_worklist(&conn, AUTO_DISTILL_BATCH, chrono::Utc::now().timestamp())
@@ -2333,6 +2353,30 @@ fn claim_auto_distill_round(host: &dyn JobHost) -> Option<(JobGuard, Vec<i64>)> 
         return None; // `job` drops here, releasing the flag
     }
     Some((job, ids))
+}
+
+/// Share the headless distill lock with auto rounds so idle updates never stop a paid request.
+fn take_auto_distill_lock(
+    job: JobGuard,
+    index: &std::path::Path,
+    inherited: bool,
+) -> Option<JobGuard> {
+    // cal distill --auto already holds this lock; app/watch rounds take their own lease.
+    let own =
+        inherited && locks::holder(index, locks::DISTILL_LOCK) == Some(Some(std::process::id()));
+    let job = if own {
+        job
+    } else {
+        match locks::acquire(index, locks::DISTILL_LOCK).ok()? {
+            locks::Acquire::Acquired(lock) => job.holding(lock),
+            locks::Acquire::Held(_) => return None,
+        }
+    };
+    // Paired with the updater taking rewrite.lock before probing distill.lock, so neither can race past the other.
+    if locks::holder(index, locks::REWRITE_LOCK).is_some() {
+        return None;
+    }
+    Some(job)
 }
 
 /// One auto-distill round on a claimed batch. Returns what it distilled (a round that
@@ -2484,6 +2528,51 @@ mod tests {
     /// Generous, as in the locks tests: a child another test thread is spawning holds a
     /// dropped lock until its exec.
     const FREED: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    fn automatic_distillation_is_visible_to_idle_updates_and_yields_to_rewrite() {
+        let index = lock_dir("auto_distill_update");
+        let flags = super::JobFlags::default();
+        let job = JobGuard::try_acquire(&flags.distill.0).unwrap();
+        let job = super::take_auto_distill_lock(job, &index, false).unwrap();
+        assert!(
+            crate::locks::holder(&index, crate::locks::DISTILL_LOCK).is_some(),
+            "an updater must see an automatic LLM request in progress"
+        );
+        drop(job);
+        assert!(crate::locks::wait_until_free(
+            &index,
+            crate::locks::DISTILL_LOCK,
+            FREED
+        ));
+        let crate::locks::Acquire::Acquired(_rewrite) =
+            crate::locks::acquire(&index, crate::locks::REWRITE_LOCK).unwrap()
+        else {
+            panic!("rewrite lock is free")
+        };
+        let job = JobGuard::try_acquire(&flags.distill.0).unwrap();
+        assert!(super::take_auto_distill_lock(job,&index,false).is_none(), "an update holding rewrite.lock must stop new automatic LLM work before quota reservation");
+        assert!(!flags.distill.0.is_set());
+    }
+
+    #[test]
+    fn a_cancelled_project_distill_keeps_its_install_lease_until_the_request_returns() {
+        let index = lock_dir("cancelled-project-update");
+        let flags = super::JobFlags::default();
+        let request = super::claim_project_distill(&flags, &index).unwrap();
+        flags.distill.0.clear();
+        assert!(!request.is_current());
+        assert!(
+            crate::locks::holder(&index, crate::locks::DISTILL_LOCK).is_some(),
+            "cancel clears the UI flag, not the lifetime of the HTTP request"
+        );
+        drop(request);
+        assert!(crate::locks::wait_until_free(
+            &index,
+            crate::locks::DISTILL_LOCK,
+            FREED
+        ));
+    }
 
     /// The app's builds (a Build click, the watcher's top-ups) and a terminal `cal embed` never
     /// embed side by side: the app's build gives its claim back while another process holds

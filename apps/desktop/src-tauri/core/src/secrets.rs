@@ -102,12 +102,59 @@ fn require_keychain_mode(provider: &str) -> Result<()> {
     Ok(())
 }
 
+/// A non-secret revision lets authentication retries wait for an actual token-file correction.
+pub fn credential_file_revision(provider: &str) -> Result<Option<String>> {
+    let Some(path) = configured_key_file(provider)? else {
+        return Ok(None);
+    };
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|_| anyhow!("cannot inspect credential source"))?;
+    #[cfg(unix)]
+    validate_private_file(&metadata, unsafe { libc::geteuid() })?;
+    let modified = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    // Atomic rotations can preserve length and mtime, but their file identity still changes.
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{}", metadata.dev(), metadata.ino(), metadata.len())
+    };
+    #[cfg(not(unix))]
+    let identity = metadata.len().to_string();
+    Ok(Some(format!("{identity}:{modified}")))
+}
+
 /// In-memory cache of resolved keys (provider -> Some(key) | None), so we hit the OS
 /// keychain at most ONCE per provider per process. Without this, has_key/pick_synth
 /// poll the keychain on every UI query — which on macOS re-prompts for access every
 /// time (especially in dev, where each rebuild is a "new" app). Writes keep it in sync.
 static CACHE: LazyLock<Mutex<HashMap<String, Option<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Each process notices a user correction once, including a save made by another app instance.
+static CORRECTIONS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// An explicit correction permits one fresh Keychain read, never a prompt loop after Deny.
+pub(crate) fn refresh_keychain_cache(provider: &str, revision: &str) {
+    if revision.is_empty() {
+        return;
+    }
+    if let Ok(mut seen) = CORRECTIONS.lock() {
+        if seen
+            .get(provider)
+            .is_some_and(|previous| previous == revision)
+        {
+            return;
+        }
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.remove(provider);
+        }
+        seen.insert(provider.into(), revision.into());
+    }
+}
 
 fn entry(provider: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(SERVICE, provider).context("opening credential-store entry")
@@ -182,6 +229,25 @@ mod tests {
 
     fn forget_cached(provider: &str) {
         CACHE.lock().unwrap().remove(provider);
+    }
+
+    #[test]
+    fn a_keychain_correction_refreshes_once_and_preserves_a_cached_deny() {
+        let provider = "review-keychain-cached-correction";
+        CACHE
+            .lock()
+            .unwrap()
+            .insert(provider.into(), Some("old-test-key".into()));
+        refresh_keychain_cache(provider, "correction-one");
+        assert!(!CACHE.lock().unwrap().contains_key(provider));
+        CACHE.lock().unwrap().insert(provider.into(), None);
+        refresh_keychain_cache(provider, "correction-one");
+        assert!(
+            CACHE.lock().unwrap().contains_key(provider),
+            "an unchanged correction must not repeatedly prompt after Deny"
+        );
+        refresh_keychain_cache(provider, "correction-two");
+        assert!(!CACHE.lock().unwrap().contains_key(provider));
     }
 
     /// Real credential-store roundtrip (writes to the OS keychain). Ignored by
@@ -399,6 +465,127 @@ mod file_tests {
         assert!(
             result.is_err(),
             "an explicit credential error must not send synthesis to another provider"
+        );
+    }
+
+    #[test]
+    fn credential_revision_detects_an_atomic_rotation_with_the_same_length_and_mtime() {
+        let f = Fixture::new("file_revision");
+        let before = credential_file_revision(f.provider).unwrap();
+        let modified = fs::metadata(&f.key).unwrap().modified().unwrap();
+        let replacement = f.key.with_extension("new");
+        private_write(&replacement, "file-token-two\n");
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        fs::rename(&replacement, &f.key).unwrap();
+        assert_ne!(
+            credential_file_revision(f.provider).unwrap(),
+            before,
+            "file identity must detect a rotation even when size/timestamp were preserved"
+        );
+    }
+
+    #[test]
+    fn an_auth_retry_wakes_only_after_the_selected_local_token_is_corrected() {
+        use crate::{
+            db::test_support::TestIndex,
+            indexer::{self, ParsedMessage, ParsedThread},
+            knowledge,
+        };
+        let f = Fixture::new("file_auth_retry");
+        let mut conn = TestIndex::new("file_auth_retry");
+        let now = 1_800_000_000;
+        let source = indexer::source_id(&conn, "claude_code").unwrap();
+        indexer::upsert_thread(
+            &mut conn,
+            source,
+            &ParsedThread {
+                external_id: "file_auth_retry".into(),
+                updated_at: Some(now - 3600),
+                messages: (0..4)
+                    .map(|i| ParsedMessage {
+                        role: "user".into(),
+                        text: format!("Message {i}"),
+                        tool_name: None,
+                        ts: Some(now - 3600),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tid = conn
+            .query_row("SELECT id FROM threads", [], |row| row.get(0))
+            .unwrap();
+        knowledge::app_config::put(&conn, "knowledge.provider", f.provider).unwrap();
+        knowledge::app_config::put_flag(&conn, knowledge::retry::ENABLED_KEY, true).unwrap();
+        knowledge::set_error_at(&conn, tid, "HTTP 401 unauthorized", now, None, None).unwrap();
+        assert!(
+            !knowledge::retry::has_due(&conn, now + 86400).unwrap(),
+            "unchanged credentials must not be retried on a timer"
+        );
+        let replacement = f.key.with_extension("fixed");
+        private_write(&replacement, "file-token-two\n");
+        fs::rename(replacement, &f.key).unwrap();
+        assert!(knowledge::retry::has_due(&conn, now + 120).unwrap());
+        assert_eq!(
+            knowledge::auto_distill_worklist(&conn, 1, now + 120).unwrap(),
+            vec![tid]
+        );
+        assert_eq!(
+            knowledge::auto_distill_remaining_today(&conn, now + 120).unwrap(),
+            49
+        );
+    }
+
+    #[test]
+    fn a_single_thread_auth_error_uses_the_source_from_before_the_reply() {
+        use crate::{
+            db::test_support::TestIndex,
+            indexer::{self, ParsedMessage, ParsedThread},
+            knowledge,
+        };
+        let f = Fixture::new("review-single-thread-rotation");
+        let mut conn = TestIndex::new("review-single-thread-rotation");
+        let now = chrono::Utc::now().timestamp();
+        let source_id = indexer::source_id(&conn, "claude_code").unwrap();
+        indexer::upsert_thread(
+            &mut conn,
+            source_id,
+            &ParsedThread {
+                external_id: "review-single-thread-rotation".into(),
+                updated_at: Some(now - 3600),
+                messages: (0..4)
+                    .map(|i| ParsedMessage {
+                        role: "user".into(),
+                        text: format!("Message {i}"),
+                        tool_name: None,
+                        ts: Some(now - 3600),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tid = conn
+            .query_row("SELECT id FROM threads", [], |row| row.get(0))
+            .unwrap();
+        knowledge::app_config::put(&conn, "knowledge.provider", f.provider).unwrap();
+        knowledge::app_config::put_flag(&conn, knowledge::retry::ENABLED_KEY, true).unwrap();
+        let (source, key) = knowledge::retry::AttemptSource::resolve(&conn, f.provider).unwrap();
+        assert_eq!(key.as_deref(), Some("file-token-one"));
+        let replacement = f.key.with_extension("rotated");
+        private_write(&replacement, "file-token-two\n");
+        fs::rename(replacement, &f.key).unwrap();
+        knowledge::set_attempt_error(&conn, tid, &anyhow!("HTTP 401 unauthorized"), &source)
+            .unwrap();
+        assert!(
+            knowledge::retry::has_due(&conn, now + 120).unwrap(),
+            "an in-flight old-key rejection must not block the already-corrected token"
         );
     }
 

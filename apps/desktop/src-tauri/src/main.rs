@@ -6,6 +6,12 @@ use std::path::Path;
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
 
+    // Only the first argument selects a hidden app; search text never changes launch mode.
+    if argv.get(1).map(String::as_str) == Some("--background") {
+        callimachus_lib::run_background();
+        return;
+    }
+
     // Remove every agent integration (skill, MCP entries, hooks, `cal` link) and exit. The
     // Windows uninstaller runs this so hooks don't keep pointing at a deleted app; it also works
     // by hand on macOS/Linux before trashing the app. Only as the FIRST argument (which is how
