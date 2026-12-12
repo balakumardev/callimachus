@@ -2544,7 +2544,8 @@ async fn export_thread(
 /// Whether any cloud provider key is stored — gates the "Synthesize" action.
 #[tauri::command]
 async fn can_synthesize() -> AppResult<bool> {
-    blocking(|| Ok(pick_synth_provider().is_some())).await
+    // Invalid external credentials must surface here rather than silently enabling another engine.
+    blocking(|| Ok(pick_synth_provider()?.is_some())).await
 }
 
 /// The CLI LLM backends (Claude Code / Codex) and whether each is installed, so the distillation

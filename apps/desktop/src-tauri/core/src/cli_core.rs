@@ -3848,7 +3848,8 @@ fn cmd_export(args: &[String]) -> anyhow::Result<()> {
     let detail = search::thread_detail(&conn, id)?
         .ok_or_else(|| anyhow::anyhow!("thread {id} not found"))?;
     let synthesis = if o.synthesize {
-        let (provider, model) = crate::pick_synth_provider()
+        // Propagate an explicit credential-file error instead of falling back to another provider.
+        let (provider, model) = crate::pick_synth_provider()?
             .ok_or_else(|| anyhow::anyhow!("--synthesize needs an API key; add one in the app"))?;
         let key = secrets::get_key(provider)?;
         let base_url = knowledge::get_provider_base_url(&conn, provider)?;

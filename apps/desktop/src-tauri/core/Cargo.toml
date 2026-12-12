@@ -80,6 +80,10 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 rusqlite = { version = "0.40", features = ["trace"] }
 
+# Open existing credential files without following symlinks or blocking on a FIFO.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Free-space probe before Reclaim space / Shrink index rewrites the file (cleanup.rs
 # `volume_space`). Already in the lock graph through keyring; this only turns on the
 # FileSystem bindings (GetDiskFreeSpaceExW, GetVolumePathNameW).

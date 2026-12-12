@@ -349,11 +349,14 @@ pub const SYNTH_MODELS: &[(&str, &str)] = &[
 
 /// First provider with a stored key (local `ollama` is keyless, so never auto-picked;
 /// `ollama_cloud` is keyed, so it can be).
-pub fn pick_synth_provider() -> Option<(&'static str, &'static str)> {
-    SYNTH_MODELS
-        .iter()
-        .copied()
-        .find(|(p, _)| secrets::has_key(p))
+pub fn pick_synth_provider() -> anyhow::Result<Option<(&'static str, &'static str)>> {
+    // Explicit credential-source errors must stop selection, not send data to another provider.
+    for &(provider, model) in SYNTH_MODELS {
+        if secrets::get_key(provider)?.is_some() {
+            return Ok(Some((provider, model)));
+        }
+    }
+    Ok(None)
 }
 
 pub fn synth_default_model(provider: &str) -> Option<&'static str> {
@@ -375,7 +378,8 @@ pub fn is_keyless(provider: &str) -> bool {
 pub fn resolve_synth(provider: Option<&str>, model: Option<&str>) -> AppResult<(String, String)> {
     match provider.filter(|p| !p.is_empty()) {
         Some(p) => {
-            if !is_keyless(p) && !secrets::has_key(p) {
+            // Keep an explicit file error visible rather than reporting an absent Keychain key.
+            if !is_keyless(p) && secrets::get_key(p)?.is_none() {
                 return Err(anyhow::anyhow!("no API key stored for {p}").into());
             }
             let model = model
@@ -389,7 +393,7 @@ pub fn resolve_synth(provider: Option<&str>, model: Option<&str>) -> AppResult<(
             Ok((p.to_string(), model))
         }
         None => {
-            let (p, m) = pick_synth_provider().ok_or_else(|| {
+            let (p, m) = pick_synth_provider()?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "the engine is the first saved API key, and none is saved: add one in Settings > AI engine or pick an engine"
                 )

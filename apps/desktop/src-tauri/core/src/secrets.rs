@@ -1,13 +1,106 @@
-//! API-key storage in the OS credential store — macOS Keychain, Windows Credential
-//! Manager, or the Linux Secret Service — via the cross-platform `keyring` crate.
-//! Keys never touch the SQLite DB or any config file. Each provider's key is stored
-//! under service "callimachus", account = the provider name.
+//! API keys default to the OS credential store under service "callimachus".
+//! On Unix, an explicit per-user credential-files.json can select an existing private
+//! token file per provider; only its absolute path is configured, never the key itself.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 const SERVICE: &str = "callimachus";
+
+/// Bound both the path-only configuration and each externally managed token read.
+#[cfg(unix)]
+const MAX_CREDENTIAL_FILE_BYTES: u64 = 16_384;
+
+/// Credential selection belongs to the user, not to an index or its CALLIMACHUS_DB override.
+fn credential_files_path() -> PathBuf {
+    #[cfg(all(test, unix))]
+    if let Some(path) = file_tests::CONFIG.with(|c| c.borrow().clone()) {
+        return path;
+    }
+    crate::db::app_data_dir().join("credential-files.json")
+}
+
+/// Read only a bounded, owner-private regular file through a no-follow, nonblocking handle.
+#[cfg(unix)]
+fn read_private_file(path: &std::path::Path) -> Result<Option<String>> {
+    use std::fs::OpenOptions;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => bail!("cannot open private credential file; check its path and permissions"),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|_| anyhow!("cannot inspect credential file"))?;
+    // Check the opened object, not a path that could have been swapped before open.
+    validate_private_file(&metadata, unsafe { libc::geteuid() })?;
+    if metadata.len() > MAX_CREDENTIAL_FILE_BYTES {
+        bail!("credential file exceeds the 16 KiB limit");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow!("cannot read private credential file"))?;
+    if bytes.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        bail!("credential file exceeds the 16 KiB limit");
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| anyhow!("credential file must contain UTF-8 text"))
+}
+
+/// File credentials require Unix owner/mode checks; other platforms retain Keychain defaults.
+#[cfg(not(unix))]
+fn read_private_file(path: &std::path::Path) -> Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => bail!("explicit credential files are supported only on Unix"),
+    }
+}
+
+/// Reject other owners, shared permissions, devices and pipes before reading any bytes.
+#[cfg(unix)]
+fn validate_private_file(metadata: &std::fs::Metadata, owner: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        bail!("credential file must be a regular file owned by you with owner-only permissions (0600 or 0400)");
+    }
+    Ok(())
+}
+
+/// An invalid explicit selection fails closed instead of prompting for a different credential.
+fn configured_key_file(provider: &str) -> Result<Option<PathBuf>> {
+    let Some(config) = read_private_file(&credential_files_path())? else {
+        return Ok(None);
+    };
+    let paths: HashMap<String, PathBuf> = serde_json::from_str(&config).map_err(|_| {
+        anyhow!("credential-files.json must map provider names to absolute file paths")
+    })?;
+    let Some(path) = paths.get(provider) else {
+        return Ok(None);
+    };
+    if !path.is_absolute() {
+        bail!("credential-files.json requires an absolute credential-file path");
+    }
+    Ok(Some(path.clone()))
+}
+
+/// Keychain controls must not mutate an external token file or an unused Keychain entry.
+fn require_keychain_mode(provider: &str) -> Result<()> {
+    if configured_key_file(provider)?.is_some() {
+        bail!("this provider uses credential-files.json; manage the existing token file, or remove its mapping before changing a Keychain key");
+    }
+    Ok(())
+}
 
 /// In-memory cache of resolved keys (provider -> Some(key) | None), so we hit the OS
 /// keychain at most ONCE per provider per process. Without this, has_key/pick_synth
@@ -22,6 +115,8 @@ fn entry(provider: &str) -> Result<keyring::Entry> {
 
 /// Store (or replace) the API key for a provider.
 pub fn set_key(provider: &str, key: &str) -> Result<()> {
+    // External credentials stay managed by their existing owner, never by this control.
+    require_keychain_mode(provider)?;
     entry(provider)?.set_password(key).context("writing key")?;
     if let Ok(mut c) = CACHE.lock() {
         c.insert(provider.to_string(), Some(key.to_string()));
@@ -29,8 +124,19 @@ pub fn set_key(provider: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetch a provider's API key, or None if not set. Cached in memory after the first read.
+/// Fetch a provider's API key; external files rotate live, while Keychain reads stay cached.
 pub fn get_key(provider: &str) -> Result<Option<String>> {
+    // Re-resolve an explicitly selected file before the Keychain cache on every request.
+    if let Some(path) = configured_key_file(provider)? {
+        let text = read_private_file(&path)?.ok_or_else(|| {
+            anyhow!("configured credential file is missing; Keychain was not used")
+        })?;
+        let key = text.trim();
+        if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("credential file must contain one nonempty token");
+        }
+        return Ok(Some(key.to_owned()));
+    }
     if let Ok(c) = CACHE.lock() {
         if let Some(cached) = c.get(provider) {
             return Ok(cached.clone());
@@ -53,6 +159,8 @@ pub fn get_key(provider: &str) -> Result<Option<String>> {
 
 /// Remove a provider's API key (no error if it was absent).
 pub fn delete_key(provider: &str) -> Result<()> {
+    // Disconnecting a Keychain key must not delete or bypass an external credential.
+    require_keychain_mode(provider)?;
     let res = match entry(provider)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(anyhow::Error::from(e).context("deleting key")),
@@ -91,5 +199,222 @@ mod tests {
         delete_key(provider).unwrap();
         forget_cached(provider);
         assert_eq!(get_key(provider).unwrap(), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod file_tests {
+    use super::*;
+    use crate::db::test_support::TestDir;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        pub(super) static CONFIG: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    struct Fixture {
+        _dir: TestDir,
+        config: PathBuf,
+        key: PathBuf,
+        provider: &'static str,
+    }
+
+    fn private_write(path: &Path, bytes: impl AsRef<[u8]>) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    impl Fixture {
+        fn new(provider: &'static str) -> Self {
+            let dir = TestDir::new(provider);
+            let config = dir.with_file_name("credential-files.json");
+            let key = dir.with_file_name("router-token");
+            private_write(&key, "file-token-one\n");
+            private_write(
+                &config,
+                serde_json::to_vec(&serde_json::json!({provider: key})).unwrap(),
+            );
+            CONFIG.with(|c| *c.borrow_mut() = Some(config.clone()));
+            // A real old-process cache must never override an explicitly selected file.
+            CACHE
+                .lock()
+                .unwrap()
+                .insert(provider.into(), Some("cached-keychain-value".into()));
+            Self {
+                _dir: dir,
+                config,
+                key,
+                provider,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            CONFIG.with(|c| *c.borrow_mut() = None);
+            CACHE.lock().unwrap().remove(self.provider);
+        }
+    }
+
+    #[test]
+    fn explicit_file_beats_a_cached_keychain_key_and_follows_atomic_rotation() {
+        let f = Fixture::new("file_read_rotation");
+        assert_eq!(
+            get_key(f.provider).unwrap().as_deref(),
+            Some("file-token-one")
+        );
+        let replacement = f.key.with_extension("new");
+        private_write(&replacement, "file-token-two\n");
+        fs::rename(replacement, &f.key).unwrap();
+        assert_eq!(
+            get_key(f.provider).unwrap().as_deref(),
+            Some("file-token-two")
+        );
+        fs::remove_file(&f.config).unwrap();
+        assert_eq!(
+            get_key(f.provider).unwrap().as_deref(),
+            Some("cached-keychain-value")
+        );
+    }
+
+    #[test]
+    fn unconfigured_providers_keep_their_keychain_cache() {
+        let f = Fixture::new("file_unconfigured");
+        private_write(&f.config, "{}");
+        assert_eq!(
+            get_key(f.provider).unwrap().as_deref(),
+            Some("cached-keychain-value")
+        );
+    }
+
+    #[test]
+    fn missing_invalid_or_oversized_tokens_never_fall_back_or_echo_contents() {
+        let f = Fixture::new("file_bad_token");
+        for bytes in [
+            Vec::new(),
+            b" \n\t".to_vec(),
+            b"private-sentinel\nsecond-token".to_vec(),
+            vec![0xff],
+            vec![b'X'; 16_385],
+        ] {
+            private_write(&f.key, bytes);
+            let error =
+                get_key(f.provider).expect_err("invalid explicit credentials must fail closed");
+            assert!(!format!("{error:#}").contains("private-sentinel"));
+            assert!(!has_key(f.provider));
+        }
+        fs::remove_file(&f.key).unwrap();
+        assert!(get_key(f.provider).is_err());
+    }
+
+    #[test]
+    fn malformed_or_unsafe_config_never_falls_back_or_echoes_contents() {
+        let f = Fixture::new("file_bad_config");
+        for config in [
+            "not-json private-sentinel".to_owned(),
+            format!(r#"{{"{}":{{"secret":"private-sentinel"}}}}"#, f.provider),
+            format!(r#"{{"{}":"relative-token"}}"#, f.provider),
+            "X".repeat(16_385),
+        ] {
+            private_write(&f.config, config);
+            let error =
+                get_key(f.provider).expect_err("invalid credential selection must fail closed");
+            assert!(!format!("{error:#}").contains("private-sentinel"));
+        }
+        private_write(&f.config, "{}");
+        fs::set_permissions(&f.config, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(get_key(f.provider).is_err());
+    }
+
+    #[test]
+    fn credential_files_must_be_owner_only_regular_files_not_links_or_pipes() {
+        let f = Fixture::new("file_permissions");
+        for mode in [0o640, 0o604, 0o666] {
+            fs::set_permissions(&f.key, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(get_key(f.provider).is_err());
+        }
+        fs::remove_file(&f.key).unwrap();
+        let real = f.key.with_extension("real");
+        private_write(&real, "private-token");
+        symlink(&real, &f.key).unwrap();
+        assert!(get_key(f.provider).is_err());
+        fs::remove_file(&f.key).unwrap();
+        fs::create_dir(&f.key).unwrap();
+        assert!(get_key(f.provider).is_err());
+        fs::remove_dir(&f.key).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&f.key)
+            .status()
+            .unwrap()
+            .success());
+        assert!(
+            get_key(f.provider).is_err(),
+            "a FIFO must fail without blocking"
+        );
+    }
+
+    #[test]
+    fn config_symlinks_are_rejected_even_when_the_target_is_private() {
+        let f = Fixture::new("file_config_link");
+        let real = f.config.with_extension("real");
+        fs::rename(&f.config, &real).unwrap();
+        symlink(&real, &f.config).unwrap();
+        assert!(get_key(f.provider).is_err());
+    }
+
+    #[test]
+    fn an_other_owner_is_rejected_without_requiring_a_privileged_test() {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::new("file_owner");
+        let metadata = fs::metadata(&f.key).unwrap();
+        assert!(validate_private_file(&metadata, metadata.uid().wrapping_add(1)).is_err());
+    }
+
+    #[test]
+    fn automatic_synthesis_does_not_switch_providers_when_an_explicit_file_is_missing() {
+        let f = Fixture::new("file_provider_fallback");
+        private_write(
+            &f.config,
+            serde_json::to_vec(&serde_json::json!({"anthropic": f.key})).unwrap(),
+        );
+        fs::remove_file(&f.key).unwrap();
+        let previous = CACHE
+            .lock()
+            .unwrap()
+            .insert("openai".into(), Some("other-provider-cached-key".into()));
+        let result = crate::resolve_synth(None, None);
+        let mut cache = CACHE.lock().unwrap();
+        match previous {
+            Some(value) => {
+                cache.insert("openai".into(), value);
+            }
+            None => {
+                cache.remove("openai");
+            }
+        }
+        drop(cache);
+        assert!(
+            result.is_err(),
+            "an explicit credential error must not send synthesis to another provider"
+        );
+    }
+
+    #[test]
+    fn key_controls_do_not_overwrite_or_delete_an_external_credential() {
+        let f = Fixture::new("file_write_controls");
+        assert!(set_key(f.provider, "replacement").is_err());
+        assert!(delete_key(f.provider).is_err());
+        assert_eq!(fs::read_to_string(&f.key).unwrap(), "file-token-one\n");
+        assert_eq!(
+            get_key(f.provider).unwrap().as_deref(),
+            Some("file-token-one")
+        );
+        fs::remove_file(&f.key).unwrap();
+        assert!(set_key(f.provider, "replacement").is_err());
+        assert!(delete_key(f.provider).is_err());
+        assert!(!f.key.exists());
     }
 }

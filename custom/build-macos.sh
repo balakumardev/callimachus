@@ -27,7 +27,7 @@ fi
 version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$out/build-state.json")"
 tag="fork-v${version}"
 app="$out/Callimachus.app"
-# A stable, dedicated identity keeps Keychain access tied to this fork across rebuilds.
+# The dedicated identity verifies fork provenance; self-signed updates can still re-prompt Keychain.
 codesign --force --deep --timestamp=none --sign "$CALLIMACHUS_SIGNING_IDENTITY" "$app"
 codesign --verify --deep --strict "$app"
 for bin in cal callimachus-mcp; do

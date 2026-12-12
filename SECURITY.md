@@ -23,8 +23,15 @@ Specifically:
   their folders are 0700 and their files 0600. They stay on your machine; a copy
   you make with `cal backup --to DIR` is as private as the folder you put it in.
 - Embeddings are computed **on-device**; no text is sent to a cloud embedding API.
-- API keys are stored in the **OS keychain**, never in plaintext on disk or in the
-  repo.
+- API keys default to the **OS keychain**, never the index or repo. On Unix you can
+  explicitly select an existing private token file per provider using
+  `credential-files.json` in the app's normal data folder (independent of
+  `CALLIMACHUS_DB`): `{"anthropic":"/absolute/path/to/existing-token"}`. Only paths go
+  in that configuration. Both files must be owned by you, owner-only (0600 or 0400),
+  regular files, not symlinks, and at most 16 KiB. Selected files are read again for
+  each key lookup; missing or invalid files fail without switching credentials or providers.
+  Callimachus never writes or deletes the external token. This opt-in mode relies
+  on filesystem permissions rather than Keychain's per-app approval.
 - The desktop app keeps a diagnostics log, `callimachus.log`, next to `index.db`
   (rotated at 1 MB, keeping one previous copy as `callimachus.log.1`; readable
   only by you on macOS and Linux). It records background errors, which can

@@ -494,6 +494,7 @@ dependencies = [
  "futures-util",
  "genai",
  "keyring",
+ "libc",
  "notify",
  "notify-debouncer-full",
  "r2d2",
