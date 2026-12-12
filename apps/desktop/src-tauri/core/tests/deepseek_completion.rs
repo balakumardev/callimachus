@@ -85,3 +85,46 @@ async fn malformed_provider_output_is_an_error_not_a_successful_summary() {
         "truncated JSON must not be returned to a writer"
     );
 }
+
+#[tokio::test]
+async fn keyed_model_catalogs_send_auth_only_to_the_custom_host() {
+    for provider in ["anthropic", "openai"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            let body = r#"{"data":[{"id":"deepseek-v4.1-flash"}]}"#;
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+            request.to_ascii_lowercase()
+        });
+        let models = tokio::time::timeout(
+            Duration::from_secs(5),
+            callimachus_core::agent::list_models(provider, Some(&url), Some("test-key")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(models, ["deepseek-v4.1-flash"]);
+        if provider == "anthropic" {
+            assert!(request.starts_with("get /v1/models?limit=1000 "));
+            assert!(request.contains("x-api-key: test-key"));
+        } else {
+            assert!(request.starts_with("get /v1/models "));
+            assert!(request.contains("authorization: bearer test-key"));
+        }
+    }
+}

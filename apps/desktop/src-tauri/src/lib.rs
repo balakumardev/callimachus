@@ -2277,6 +2277,7 @@ async fn search_by_file(
 #[allow(clippy::too_many_arguments)] // Tauri injects app/generation/channel; the rest are the chat params
 async fn send_chat(
     app: AppHandle,
+    pool: tauri::State<'_, db::ReadPool>,
     generation: tauri::State<'_, ChatGeneration>,
     on_token: tauri::ipc::Channel<agent::ChatChunk>,
     thread_id: String,
@@ -2285,6 +2286,12 @@ async fn send_chat(
     base_url: Option<String>,
     messages: Vec<agent::ChatMessage>,
 ) -> AppResult<String> {
+    // Keyed providers must inherit their saved proxy even when the picker omits base_url.
+    let p = provider.clone();
+    let base_url = read_blocking(&pool, move |conn| {
+        knowledge::resolved_provider_base_url(conn, &p, base_url.as_deref())
+    })
+    .await?;
     // CLI backends are keyless (they use the CLI's own logged-in auth); only keyed providers
     // need a stored key. The keychain can block (or prompt), so read it off the runtime.
     let key = if agent::is_cli_provider(&provider) {
@@ -2420,10 +2427,20 @@ async fn provider_has_key(provider: String) -> AppResult<bool> {
 /// List the models a provider currently offers (from its API). Free-text entry in
 /// the UI still works; this populates the suggestions with real, current options.
 #[tauri::command]
-async fn list_models(provider: String, base_url: Option<String>) -> AppResult<Vec<String>> {
+async fn list_models(
+    pool: tauri::State<'_, db::ReadPool>,
+    provider: String,
+    base_url: Option<String>,
+) -> AppResult<Vec<String>> {
     if agent::is_cli_provider(&provider) {
         return Ok(agent::cli_models(&provider)); // keyless: suggest aliases, no API call
     }
+    // Use the same saved endpoint as distillation rather than exposing a proxy key to a default host.
+    let p = provider.clone();
+    let base_url = read_blocking(&pool, move |conn| {
+        knowledge::resolved_provider_base_url(conn, &p, base_url.as_deref())
+    })
+    .await?;
     let p = provider.clone();
     let key = blocking(move || secrets::get_key(&p)).await?;
     Ok(agent::list_models(&provider, base_url.as_deref(), key.as_deref()).await?)

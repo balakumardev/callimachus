@@ -2120,7 +2120,7 @@ pub async fn list_models(
         "anthropic" => {
             let key = api_key.ok_or_else(|| anyhow::anyhow!("missing Anthropic API key"))?;
             client
-                .get("https://api.anthropic.com/v1/models?limit=1000")
+                .get(models_url("anthropic", base_url)?)
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
                 .send()
@@ -2132,7 +2132,7 @@ pub async fn list_models(
         "openai" => {
             let key = api_key.ok_or_else(|| anyhow::anyhow!("missing OpenAI API key"))?;
             client
-                .get("https://api.openai.com/v1/models")
+                .get(models_url("openai", base_url)?)
                 .bearer_auth(key)
                 .send()
                 .await?
@@ -2214,9 +2214,45 @@ pub async fn list_models(
     Ok(ids)
 }
 
+/// The model-list URL for the two keyed adapters with a custom API endpoint.
+fn models_url(provider: &str, base_url: Option<&str>) -> Result<String> {
+    let (default, path) = match provider {
+        "anthropic" => ("https://api.anthropic.com/v1", "models?limit=1000"),
+        "openai" => ("https://api.openai.com/v1", "models"),
+        other => bail!("unknown model-list adapter: {other}"),
+    };
+    // A custom API key belongs to its configured host, including when listing models.
+    let base = base_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(default)
+        .trim_end_matches('/');
+    Ok(format!("{base}/{path}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_listing_keeps_custom_credentials_on_the_configured_endpoint() {
+        assert_eq!(
+            models_url("anthropic", Some(" https://proxy.example/v1/ ")).unwrap(),
+            "https://proxy.example/v1/models?limit=1000"
+        );
+        assert_eq!(
+            models_url("openai", Some("https://proxy.example/v1")).unwrap(),
+            "https://proxy.example/v1/models"
+        );
+        assert_eq!(
+            models_url("anthropic", None).unwrap(),
+            "https://api.anthropic.com/v1/models?limit=1000"
+        );
+        assert_eq!(
+            models_url("openai", Some(" ")).unwrap(),
+            "https://api.openai.com/v1/models"
+        );
+    }
 
     #[test]
     fn invalid_distillation_never_replaces_saved_knowledge() {

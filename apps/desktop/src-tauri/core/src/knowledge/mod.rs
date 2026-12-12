@@ -1428,6 +1428,19 @@ pub fn get_provider_base_url(conn: &Connection, provider: &str) -> Result<Option
     app_config::get_nonblank(conn, &format!("provider.{provider}.base_url"))
 }
 
+/// Resolve an explicit endpoint or the provider's saved endpoint for GUI calls.
+pub fn resolved_provider_base_url(
+    conn: &Connection,
+    provider: &str,
+    requested: Option<&str>,
+) -> Result<Option<String>> {
+    // The GUI sends no endpoint for keyed adapters; keep their saved proxy binding.
+    match requested.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) => Ok(Some(url.to_string())),
+        None => get_provider_base_url(conn, provider),
+    }
+}
+
 /// Persist a provider's custom base URL. A blank string clears it (falls back to the default).
 pub fn set_provider_base_url(conn: &Connection, provider: &str, url: &str) -> Result<()> {
     app_config::put(conn, &format!("provider.{provider}.base_url"), url.trim())
@@ -4032,6 +4045,34 @@ mod tests {
         assert_eq!(k3.decisions.len(), 1);
         assert_eq!(k3.decisions[0].text, "use jwt with refresh");
         assert!(k3.gotchas.is_empty(), "replaced, not merged");
+    }
+
+    #[test]
+    fn gui_calls_inherit_the_saved_endpoint_without_overriding_an_explicit_host() {
+        let conn = temp_db();
+        set_provider_base_url(&conn, "anthropic", "https://proxy.example/v1").unwrap();
+        assert_eq!(
+            resolved_provider_base_url(&conn, "anthropic", None)
+                .unwrap()
+                .as_deref(),
+            Some("https://proxy.example/v1")
+        );
+        assert_eq!(
+            resolved_provider_base_url(&conn, "anthropic", Some(" "))
+                .unwrap()
+                .as_deref(),
+            Some("https://proxy.example/v1")
+        );
+        assert_eq!(
+            resolved_provider_base_url(&conn, "anthropic", Some(" https://other.example/v1/ "))
+                .unwrap()
+                .as_deref(),
+            Some("https://other.example/v1/")
+        );
+        assert_eq!(
+            resolved_provider_base_url(&conn, "openai", None).unwrap(),
+            None
+        );
     }
 
     #[test]
