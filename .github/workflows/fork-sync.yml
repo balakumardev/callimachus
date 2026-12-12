@@ -1,0 +1,139 @@
+name: Fork upstream sync
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fork-upstream-sync
+  cancel-in-progress: false
+env:
+  GH_HOST: github.com
+jobs:
+  candidate:
+    if: github.repository == 'balakumardev/callimachus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      needed: ${{ steps.prepare.outputs.needed }}
+      branch: ${{ steps.prepare.outputs.branch }}
+      base: ${{ steps.prepare.outputs.base }}
+      sha: ${{ steps.record.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preserve trusted orchestration outside the merge candidate
+        run: cp custom/sync_upstream.py "$RUNNER_TEMP/sync.py"
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$RUNNER_TEMP/sync.py" prepare --state "$RUNNER_TEMP/sync-state.json"
+      - name: First bounded repair (merge conflicts only)
+        if: steps.prepare.outputs.conflicts == 'true'
+        env:
+          OCGO_API_KEY: ${{ secrets.OCGO_API_KEY }}
+        run: python3 "$RUNNER_TEMP/sync.py" repair --state "$RUNNER_TEMP/sync-state.json"
+      - id: record
+        if: steps.prepare.outputs.needed == 'true'
+        run: python3 "$RUNNER_TEMP/sync.py" record --state "$RUNNER_TEMP/sync-state.json"
+      - name: Publish a draft candidate, never main
+        if: steps.prepare.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$RUNNER_TEMP/sync.py" publish --state "$RUNNER_TEMP/sync-state.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.prepare.outputs.needed == 'true'
+        with:
+          name: sync-state
+          path: ${{ runner.temp }}/sync-state.json
+          retention-days: 7
+  gates-1:
+    needs: candidate
+    if: needs.candidate.outputs.needed == 'true'
+    uses: ./.github/workflows/fork-gates.yml
+    with:
+      sha: ${{ needs.candidate.outputs.sha }}
+      label: first
+      base: ${{ needs.candidate.outputs.base }}
+  repair:
+    needs: [candidate, gates-1]
+    if: ${{ !cancelled() && needs.gates-1.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      sha: ${{ steps.record.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sync-state
+          path: ${{ runner.temp }}/state
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: fork-gates-first
+          path: ${{ runner.temp }}/gate
+      - name: Restore trusted repair code from the unchanged base
+        env:
+          BASE: ${{ needs.candidate.outputs.base }}
+          BRANCH: ${{ needs.candidate.outputs.branch }}
+        run: |
+          git show "$BASE:custom/sync_upstream.py" > "$RUNNER_TEMP/sync.py"
+          git switch -c "$BRANCH"
+      - name: Final bounded repair with real gate failures
+        env:
+          OCGO_API_KEY: ${{ secrets.OCGO_API_KEY }}
+        run: python3 "$RUNNER_TEMP/sync.py" repair --state "$RUNNER_TEMP/state/sync-state.json" --gate-log "$RUNNER_TEMP/gate/gates.log"
+      - id: record
+        run: python3 "$RUNNER_TEMP/sync.py" record --state "$RUNNER_TEMP/state/sync-state.json"
+      - name: Publish the repaired candidate without force-pushing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$RUNNER_TEMP/sync.py" publish --state "$RUNNER_TEMP/state/sync-state.json"
+  gates-2:
+    needs: [candidate, repair]
+    if: ${{ !cancelled() && needs.repair.result == 'success' }}
+    uses: ./.github/workflows/fork-gates.yml
+    with:
+      sha: ${{ needs.repair.outputs.sha }}
+      label: repaired
+      base: ${{ needs.candidate.outputs.base }}
+  land:
+    needs: [candidate, gates-1, repair, gates-2]
+    if: ${{ !cancelled() && (needs.gates-1.result == 'success' || needs.gates-2.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Land only the gated head on the unchanged target, then request a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ needs.candidate.outputs.base }}
+          BRANCH: ${{ needs.candidate.outputs.branch }}
+          HEAD: ${{ needs.repair.outputs.sha || needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [ "$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)" = "$BASE" ]
+          [ "$(gh pr view "$BRANCH" --repo "$REPO" --json headRefOid --jq .headRefOid)" = "$HEAD" ]
+          gh pr ready "$BRANCH" --repo "$REPO"
+          # GitHub atomically checks beforeOid and advances only to the exact gated commit.
+          RID="$(gh api "repos/$REPO" --jq .node_id)"
+          jq -n --arg rid "$RID" --arg base "$BASE" --arg head "$HEAD" '{query:"mutation($input:UpdateRefsInput!) { updateRefs(input:$input) { clientMutationId } }", variables:{input:{repositoryId:$rid,refUpdates:[{name:"refs/heads/main",beforeOid:$base,afterOid:$head,force:false}]}}}' | gh api graphql --input -
+          gh workflow run fork-release.yml --repo "$REPO" --ref main

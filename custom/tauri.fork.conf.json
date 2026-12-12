@@ -1,0 +1,15 @@
+{
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "macOS": { "signingIdentity": "-" }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM3M0QxRjk0NzIzMERDRjMKUldUejNEQnlsQjg5TjFIVHVlem01YSs2QWUyVDU3RkhycTlVRVZ5SzNXWTJpTGFCcmJ2T0pQbm4K",
+      "endpoints": [
+        "https://github.com/balakumardev/callimachus/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
+  }
+}
