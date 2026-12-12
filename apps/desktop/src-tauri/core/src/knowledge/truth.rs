@@ -2726,7 +2726,7 @@ mod tests {
             r#"{{"summary": "s", "decisions": ["{JSON}"], "gotchas": [],
                 "links": [{{"from": "d1", "to": "D1", "kind": "supersedes"}}]}}"#
         );
-        let d = crate::agent::parse_distilled(&answer);
+        let d = crate::agent::parse_distilled(&answer).unwrap();
         store_distilled(&mut conn, tb, &d, &input.refs, day(11, 1)).unwrap();
         assert_eq!(status(&conn, bin), FactStatus::Superseded);
         let row: (String, i64) = conn

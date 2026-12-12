@@ -1464,7 +1464,7 @@ mod tests {
             "reaffirms": ["d2", "G1", "g1"],
             "retires": ["D1", "d9"]
         }"#;
-        let mut d = crate::agent::parse_distilled(answer);
+        let mut d = crate::agent::parse_distilled(answer).unwrap();
         let report = ground_distilled(&conn, tid, &mut d, memory).unwrap();
         // (a) dropped; (b) kept; (c) kept; (d) kept.
         assert_eq!(
@@ -1522,7 +1522,7 @@ mod tests {
 
         // The same answer through `agent::distill`'s own step, on the input's corpus: the
         // memory block it was loaded with is part of it (no memory here, so (c) drops).
-        let (via_input, r2) = crate::agent::parse_grounded(answer, &input);
+        let (via_input, r2) = crate::agent::parse_grounded(answer, &input).unwrap();
         assert_eq!(via_input.decisions.len(), 3);
         assert_eq!(
             via_input.gotchas,
@@ -1533,7 +1533,7 @@ mod tests {
         // Nothing dropped, nothing touched.
         let mut clean = crate::agent::parse_distilled(
             r#"{"summary": "s", "decisions": ["Keep it simple."], "links": [{"from": "d1", "to": "D1", "kind": "supersedes"}]}"#,
-        );
+        ).unwrap();
         let r = ground_distilled(&conn, tid, &mut clean, "").unwrap();
         assert_eq!((r.kept, r.summary_line()), (1, None));
         assert_eq!(clean.links.len(), 1);
@@ -1611,7 +1611,8 @@ mod tests {
         let (d, _) = crate::agent::parse_grounded(
             r#"{"decisions": ["Sessions live in src/auth/session.rs.", "Use src/ghost2.rs."]}"#,
             &input,
-        );
+        )
+        .unwrap();
         assert_eq!(d.decisions, ["Sessions live in src/auth/session.rs."]);
     }
 
