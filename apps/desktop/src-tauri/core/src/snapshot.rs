@@ -117,7 +117,7 @@ fn build(conn: &Connection, thread_id: i64, label: Option<&str>) -> Result<NewSn
     let body = assemble(&carry, &transcript);
     let label = label
         .map(str::to_string)
-        .or_else(|| detail.title.clone())
+        .or_else(|| detail.title.as_deref().map(context::display_title))
         .unwrap_or_else(|| format!("snapshot of thread {thread_id}"));
     let token_estimate = (body.len() / 4) as i64;
     Ok(NewSnapshot {
@@ -489,6 +489,27 @@ mod tests {
         assert!(list(&conn, Some("proj_app"), 10).unwrap().is_empty());
         assert!(list(&conn, Some("pr%pp"), 10).unwrap().is_empty());
         assert_eq!(list(&conn, Some("PROJ/APP"), 10).unwrap().len(), 1);
+    }
+
+    /// A title that is a whole prompt is cut and redacted in the default label and in the
+    /// packed transcript's header.
+    #[test]
+    fn a_long_title_is_cut_in_the_label_and_the_body() {
+        let mut conn = temp_db();
+        let tid = seed_thread(&mut conn);
+        let long = format!("Cookie: sid=abc123def456 {}", "word ".repeat(100));
+        conn.execute(
+            "UPDATE threads SET title = ?1 WHERE id = ?2",
+            rusqlite::params![long, tid],
+        )
+        .unwrap();
+        let snap = create(&conn, tid, None).unwrap();
+        assert!(snap.label.ends_with('…'), "{}", snap.label);
+        let body = load(&conn, snap.id).unwrap().unwrap().body;
+        for text in [&snap.label, &body] {
+            assert!(!text.contains("abc123def456"), "{text}");
+            assert!(!text.contains(&"word ".repeat(60)), "{text}");
+        }
     }
 
     #[test]

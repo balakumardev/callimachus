@@ -578,6 +578,15 @@ impl Opts {
         }
     }
 
+    /// A thread title for human output: one short line ([`context::display_title`]) unless
+    /// `--raw`. `--json` keeps the whole title.
+    fn title<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.raw {
+            return Cow::Borrowed(text);
+        }
+        Cow::Owned(context::display_title(text))
+    }
+
     /// A `--json` payload, pretty-printed, with every string redacted unless `--raw`.
     fn json<T: serde::Serialize + ?Sized>(&self, value: &T) -> anyhow::Result<String> {
         if self.raw {
@@ -883,7 +892,7 @@ fn search_output(conn: &Connection, o: &Opts) -> anyhow::Result<String> {
     let mut out = String::new();
     for h in &hits {
         let title = h.title.as_deref().unwrap_or("(untitled)");
-        writeln!(out, "[{}] {:<11} {}", h.thread_id, h.source, o.shown(title))?;
+        writeln!(out, "[{}] {:<11} {}", h.thread_id, h.source, o.title(title))?;
         // Marks out first, so one inside a key can't hide it from the redaction.
         writeln!(out, "    {}", o.shown(&strip_marks(&h.snippet)))?;
     }
@@ -927,7 +936,7 @@ fn cmd_related(args: &[String]) -> anyhow::Result<()> {
             "[{}] {:<11} {}  ({} msgs)",
             t.id,
             t.source,
-            o.shown(title),
+            o.title(title),
             t.message_count
         );
     }
@@ -960,7 +969,7 @@ fn recent_output(conn: &Connection, o: &Opts) -> anyhow::Result<String> {
             "[{}] {:<11} {}  ({} msgs · {})",
             t.id,
             t.source,
-            o.shown(title),
+            o.title(title),
             t.message_count,
             fmt_time(t.updated_at)
         )?;
@@ -1049,7 +1058,7 @@ fn cmd_todos(args: &[String]) -> anyhow::Result<()> {
         println!(
             "    {} · {} · thread {}",
             t.source,
-            o.shown(title),
+            o.title(title),
             t.thread_id
         );
     }
@@ -2876,7 +2885,7 @@ fn check_text(hits: &[knowledge::RecallHit], o: &Opts) -> String {
             ));
         }
         if let Some(title) = h.title.as_deref() {
-            out.push_str(&format!("    from: {}\n", o.shown(title)));
+            out.push_str(&format!("    from: {}\n", o.title(title)));
         }
     }
     out
@@ -3241,7 +3250,7 @@ fn why_text(out: &why::WhyOutput, o: &Opts) -> String {
                 "  [{}] {:<11} {}  ({} · {did})",
                 t.id,
                 t.source,
-                o.shown(t.title.as_deref().unwrap_or("(untitled)")),
+                o.title(t.title.as_deref().unwrap_or("(untitled)")),
                 fmt_time(t.last_active)
             );
             for f in &t.facts {
@@ -3474,7 +3483,7 @@ fn cmd_files(args: &[String]) -> anyhow::Result<()> {
         println!(
             "{:>6}  {}",
             t.id,
-            o.shown(t.title.as_deref().unwrap_or("untitled"))
+            o.title(t.title.as_deref().unwrap_or("untitled"))
         );
     }
     Ok(())
@@ -3511,7 +3520,7 @@ fn cmd_ask(args: &[String]) -> anyhow::Result<()> {
         println!(
             "  [thread {}] {}",
             s.thread_id,
-            o.shown(s.title.as_deref().unwrap_or("untitled"))
+            o.title(s.title.as_deref().unwrap_or("untitled"))
         );
     }
     Ok(())
@@ -3626,7 +3635,7 @@ fn sessions_text(sessions: &[knowledge::ClosestSession], o: &Opts) -> String {
     for s in sessions {
         out.push_str(&format!(
             "• {} · thread {}\n    {}\n",
-            o.shown(s.title.as_deref().unwrap_or("untitled")),
+            o.title(s.title.as_deref().unwrap_or("untitled")),
             s.id,
             o.shown(&s.snippet)
         ));
@@ -3650,7 +3659,7 @@ fn recall_text(hits: &[knowledge::RecallHit], o: &Opts) -> String {
             "    {status}fact {} · {} · {} · thread {} · {:.0}% match\n",
             h.id,
             knowledge::fact_date(h.decided_at),
-            o.shown(h.title.as_deref().unwrap_or("untitled")),
+            o.title(h.title.as_deref().unwrap_or("untitled")),
             h.thread_id,
             h.similarity * 100.0
         ));
@@ -3692,7 +3701,7 @@ fn cmd_similar(args: &[String]) -> anyhow::Result<()> {
     for h in &hits {
         println!(
             "• {} · thread {} · {:.0}% match",
-            o.shown(h.title.as_deref().unwrap_or("untitled")),
+            o.title(h.title.as_deref().unwrap_or("untitled")),
             h.thread_id,
             h.similarity * 100.0
         );
@@ -5121,7 +5130,7 @@ fn print_cost_by_model(
                 "  ${:>9.2}   #{}  {}",
                 t.cost,
                 t.thread_id,
-                o.shown(t.title.as_deref().unwrap_or(""))
+                o.title(t.title.as_deref().unwrap_or(""))
             );
         }
     }
@@ -5147,7 +5156,7 @@ fn print_cost_by_session(o: &Opts, r: &cost::CostReport) {
             "  ${:>9.2}   #{}  {}  [{}, {}]{subagents}",
             t.cost,
             t.id,
-            o.shown(t.title.as_deref().unwrap_or("")),
+            o.title(t.title.as_deref().unwrap_or("")),
             t.source,
             fmt_time(t.last_active)
         );
@@ -5185,7 +5194,7 @@ fn print_cost_by_commit(o: &Opts, r: &cost::CostReport) {
             println!(
                 "               #{}  {}  ${:.2}{also}",
                 s.id,
-                o.shown(s.title.as_deref().unwrap_or("")),
+                o.title(s.title.as_deref().unwrap_or("")),
                 s.cost
             );
         }
@@ -5299,6 +5308,14 @@ mod tests {
         );
         assert_eq!(hook_for_agent(&argv(&["hook"])), None);
         assert_eq!(hook_for_agent(&argv(&["hook", "--for"])), None);
+    }
+
+    #[test]
+    fn titles_are_cut_for_people_unless_raw() {
+        let long = "word ".repeat(100);
+        let shown = parse(&argv(&[])).unwrap().title(&long).into_owned();
+        assert_eq!(shown.chars().count(), context::MAX_TITLE_CHARS + 1);
+        assert_eq!(parse(&argv(&["--raw"])).unwrap().title(&long), long);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 ---
 name: recall
 description: Recall the user's past AI coding sessions (Claude Code, Codex, Cursor and more) before redoing work, or when they mention something decided or solved before.
-version: 1.3.1
+version: 1.3.2
 user-invocable: true
 argument-hint: "[what to recall]"
 ---
@@ -12,7 +12,7 @@ Callimachus keeps one local, searchable index of every AI coding-agent conversat
 
 1. If a Callimachus memory block (decisions, gotchas, TODOs) is already in context via CLAUDE.md, AGENTS.md or the SessionStart hook, do NOT call `project_memory`; use check_decision / recall_decisions / recall_gotchas with a specific query. A hook that printed only `## Recent sessions in this repo` is a digest, not a memory block. Otherwise call `project_memory` once when you start work in a repo: it works before distillation (open TODOs, imported Claude Code memory, and the recent sessions until the repo has decisions or gotchas). The server also ships these steps as MCP prompts (`recall`, `check_decision`, `prior_work`; slash commands such as `/mcp__callimachus__recall` in Claude Code) and the memory as the resource `callimachus://memory`.
 2. Before a non-trivial technical choice, call `check_decision(proposal)`. Before starting a task, call `find_prior_work(task)`.
-3. To search, turn the ask into 1-3 keyword queries: `search_current_project` first, then `search_threads` (`hybrid: true` for fuzzy recall). For "how did we...", `ask_history` returns a cited answer.
+3. To search, turn the ask into 1-3 keyword queries: `search_current_project` first, then `search_threads` (`hybrid: true` for fuzzy recall). For "how did we...", `ask_history` returns a cited answer. If keywords and hybrid both miss a vague ask ("where did we discuss X") and you can run a shell, `cal related "<a sentence describing it>"` ranks sessions by meaning alone; check its hits before citing them.
 4. Open only the 1-2 best threads: `get_thread_knowledge` for the gist, `get_thread` for the transcript. Cite the thread and don't silently re-litigate a settled decision.
 5. Write back durable, repo-specific facts: `record_decision` / `record_gotcha` when you settle or discover one, `complete_todo` when you finish a tracked TODO.
 
@@ -46,6 +46,7 @@ Memory changes over time:
 | Task | Command |
 |---|---|
 | Search (`-y` = hybrid) | `cal search "vector index" -y` |
+| Vague "where did we discuss X" (by meaning) | `cal related "builds stop when the laptop sleeps"` |
 | Recent threads | `cal recent -n 10` |
 | Read a thread | `cal cat 42` |
 | Project memory | `cal memory` |

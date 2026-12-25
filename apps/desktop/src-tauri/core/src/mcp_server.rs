@@ -1443,10 +1443,11 @@ impl Callimachus {
         let mut out = answer.clone();
         out.push_str("\n\nSources:\n");
         for s in &prep.sources {
+            let title = s.title.as_deref().map(context::display_title);
             out.push_str(&format!(
                 "- [thread {}] {}\n",
                 s.thread_id,
-                s.title.as_deref().unwrap_or("untitled")
+                title.as_deref().unwrap_or("untitled")
             ));
         }
         let structured = redacted_value(&json!({ "answer": answer, "sources": prep.sources }))?;
@@ -1987,10 +1988,11 @@ fn fallback_result(
             if !sessions.is_empty() {
                 text.push_str("\n\nClosest past sessions by keyword (open one with get_thread):");
                 for s in &sessions {
+                    let title = s.title.as_deref().map(context::display_title);
                     text.push_str(&format!(
                         "\n- [thread {}] {}: {}",
                         s.id,
-                        s.title.as_deref().unwrap_or("(untitled)"),
+                        title.as_deref().unwrap_or("(untitled)"),
                         s.snippet
                     ));
                 }
@@ -2043,7 +2045,11 @@ fn text_result(mut text: String) -> CallToolResult {
 }
 
 /// `result` with `structured` as its structuredContent. MCP requires an object there.
-fn with_structured(mut result: CallToolResult, structured: serde_json::Value) -> CallToolResult {
+fn with_structured(
+    mut result: CallToolResult,
+    mut structured: serde_json::Value,
+) -> CallToolResult {
+    cap_titles(&mut structured);
     debug_assert!(
         structured.is_object(),
         "structuredContent must be an object"
@@ -2076,11 +2082,40 @@ fn markdown_result(text: String, mut fields: serde_json::Value) -> CallToolResul
     with_structured(result, fields)
 }
 
-/// `value` as JSON with every string redacted ([`context::to_redacted_json`]) and stripped
-/// of controls ([`strip_value_controls`]).
-fn redacted_value<T: Serialize + ?Sized>(value: &T) -> Result<serde_json::Value, ErrorData> {
+/// Cut every title and label in a tool's JSON to one short line
+/// ([`context::display_title`]): some sources title a session with its whole first prompt,
+/// tens of KB of it, and a handful of those filled the calling agent's context.
+fn cap_titles(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Array(a) => a.iter_mut().for_each(cap_titles),
+        serde_json::Value::Object(o) => {
+            for (key, v) in o.iter_mut() {
+                match v {
+                    serde_json::Value::String(s)
+                        if matches!(key.as_str(), "title" | "threadTitle" | "label") =>
+                    {
+                        *s = context::display_title(s);
+                    }
+                    _ => cap_titles(v),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `value` as a tool sends it: every string redacted ([`context::to_redacted_json`]) and
+/// every title capped.
+fn tool_json<T: Serialize + ?Sized>(value: &T) -> Result<serde_json::Value, ErrorData> {
     let json = context::to_redacted_json(value).map_err(internal)?;
     let mut value = serde_json::from_str(&json).map_err(internal)?;
+    cap_titles(&mut value);
+    Ok(value)
+}
+
+/// [`tool_json`] stripped of controls ([`strip_value_controls`]).
+fn redacted_value<T: Serialize + ?Sized>(value: &T) -> Result<serde_json::Value, ErrorData> {
+    let mut value = tool_json(value)?;
     strip_value_controls(&mut value);
     Ok(value)
 }
@@ -2115,7 +2150,7 @@ fn result_with<T: Serialize + ?Sized, S: Serialize + ?Sized>(
     text: &T,
     structured: &S,
 ) -> Result<CallToolResult, ErrorData> {
-    let json = context::to_redacted_json(text).map_err(internal)?;
+    let json = tool_json(text)?.to_string();
     let structured = redacted_value(structured)?;
     Ok(with_structured(
         CallToolResult::success(vec![ContentBlock::text(json)]),
@@ -2125,8 +2160,8 @@ fn result_with<T: Serialize + ?Sized, S: Serialize + ?Sized>(
 
 /// An object payload as both the text and the structured content.
 fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
-    let json = context::to_redacted_json(value).map_err(internal)?;
-    let mut structured = serde_json::from_str(&json).map_err(internal)?;
+    let mut structured = tool_json(value)?;
+    let json = structured.to_string();
     strip_value_controls(&mut structured);
     Ok(with_structured(
         CallToolResult::success(vec![ContentBlock::text(json)]),
@@ -2137,8 +2172,8 @@ fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
 /// A list payload: the bare array as text (as before), and `{key: [...]}` as structured
 /// content, since structuredContent must be an object.
 fn list_result<T: Serialize + ?Sized>(key: &str, items: &T) -> Result<CallToolResult, ErrorData> {
-    let json = context::to_redacted_json(items).map_err(internal)?;
-    let mut list: serde_json::Value = serde_json::from_str(&json).map_err(internal)?;
+    let mut list = tool_json(items)?;
+    let json = list.to_string();
     strip_value_controls(&mut list);
     let mut structured = serde_json::Map::new();
     structured.insert(key.to_string(), list);
@@ -3620,6 +3655,37 @@ mod tests {
         }
     }
 
+    /// An imported title can be a whole prompt: no result shape may carry it whole.
+    #[test]
+    fn every_result_shape_caps_long_titles() {
+        let long = format!("first line\n{}", "word ".repeat(2_000));
+        let row = json!({ "threadId": 1, "title": long, "label": long, "text": long });
+        for result in [
+            json_result(&row).unwrap(),
+            list_result("threads", std::slice::from_ref(&row)).unwrap(),
+            result_with(&row, &row).unwrap(),
+            markdown_result("body".into(), row.clone()),
+        ] {
+            let mut sent = result.structured_content.clone().unwrap();
+            if let Some(list) = sent.get_mut("threads") {
+                sent = list[0].take();
+            }
+            for key in ["title", "label"] {
+                let shown = sent[key].as_str().unwrap();
+                assert!(shown.starts_with("first line word"), "{shown}");
+                assert_eq!(shown.chars().count(), context::MAX_TITLE_CHARS + 1);
+            }
+            // Only titles are cut.
+            assert_eq!(sent["text"], long.as_str());
+            let text = result.content[0].as_text().unwrap().text.clone();
+            assert!(
+                text == "body" || text.len() < long.len() * 2,
+                "{}",
+                text.len()
+            );
+        }
+    }
+
     /// Controls go before the redaction in a plain-text result: an escape inside a key must
     /// not let its tail (or all of it) through once the escape is gone.
     #[test]
@@ -4924,6 +4990,20 @@ mod tests {
         for tool in ["recall_decisions", "recall_gotchas", "check_decision"] {
             assert_matches_schema(&srv, tool, &res);
         }
+        let long = fallback_result(
+            RecallOutcome::NoModel {
+                sessions: vec![ClosestSession {
+                    id: 8,
+                    title: Some("word ".repeat(100)),
+                    snippet: "user: x".into(),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        let listed = text_of(&long);
+        assert!(listed.contains("…: user: x"), "{listed}");
+        assert!(!listed.contains(&"word ".repeat(60)), "{listed}");
         // Nothing matched by keyword either: the notice alone, as before.
         let bare = fallback_result(RecallOutcome::NoModel { sessions: vec![] }, None).unwrap();
         assert_eq!(text_of(&bare), SEMANTIC_UNAVAILABLE_NOTICE);

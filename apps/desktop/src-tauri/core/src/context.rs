@@ -63,7 +63,8 @@ pub const REDACTED: &str = "[REDACTED]";
 /// (`gsk_`), xAI (`xai-`), Perplexity (`pplx-`), Replicate (`r8_`), Supabase (`sb_secret_`),
 /// DigitalOcean (`dop_v1_`, `doo_v1_`, `dor_v1_`), Shopify (`shpat_`, `shpss_`, `shpca_`,
 /// `shppa_`), Linear (`lin_api_`) and SendGrid (`SG.….…`) keys, age secret keys
-/// (`AGE-SECRET-KEY-1…`), PEM private-key blocks (a block cut off before its END line is
+/// (`AGE-SECRET-KEY-1…`), cookie strings (`Cookie:` / `Set-Cookie:` headers and curl's
+/// `-b` / `--cookie` argument), PEM private-key blocks (a block cut off before its END line is
 /// redacted through its base64 body), `Bearer` and `Basic` credentials (outside an
 /// `Authorization` header, only base64 that decodes to a `user:password` or a bare key), JWTs,
 /// the password in a URL (`postgres://user:pass@host` keeps `postgres://user:` and `@host`; a
@@ -188,6 +189,12 @@ struct ScanMemo {
     /// The same for the last value read: its end, and its last digit and letter, which say
     /// whether the value from any start in `.0..=.1` has both.
     value: std::cell::Cell<Option<ValueRun>>,
+    /// The last stop found by [`cookie_stop`]: searched from `.0` it is at `.1`, which holds
+    /// for any start in `.0..=.1`, so a line full of headers is read once.
+    cookie: std::cell::Cell<Option<(usize, usize)>>,
+    /// For [`curl_before`]: how far the word `curl` has been looked for, and where the last
+    /// one found ends.
+    curl: std::cell::Cell<(usize, Option<usize>)>,
 }
 
 /// A run of value bytes in [`ScanMemo`]: from `from` it ends at `end`; `digit` and `alpha`
@@ -486,7 +493,8 @@ fn secret_at(b: &[u8], i: usize, memo: &ScanMemo) -> Option<(usize, usize)> {
         b'l' if boundary => whole(prefixed(b, i, b"lin_api_", 32, is_alnum)),
         b'S' if boundary => whole(sendgrid_key(b, i)),
         b'e' if boundary => whole(jwt(b, i)),
-        b'-' => whole(private_key_block(b, i, memo)),
+        b'c' | b'C' if boundary => cookie_header(b, i, memo),
+        b'-' => whole(private_key_block(b, i, memo)).or_else(|| cookie_flag(b, i, memo)),
         b'B' | b'b' if boundary => bearer(b, i),
         b':' => url_credentials(b, i),
         _ => None,
@@ -501,6 +509,316 @@ fn dotted_end(b: &[u8], mut end: usize, pred: fn(u8) -> bool) -> usize {
         end = run_end(b, end + 1, pred);
     }
     end
+}
+
+/// The shortest cookie string worth hiding, so `cookie: a=1` in prose stays readable.
+const MIN_COOKIE_BYTES: usize = 12;
+
+/// Bytes a cookie name is made of.
+fn is_cookie_name(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"_-.~%!#$*+|^[]".contains(&c)
+}
+
+/// Bytes of an unquoted cookie value.
+fn is_cookie_value(c: u8) -> bool {
+    !c.is_ascii_whitespace() && !matches!(c, b';' | b'"' | b'\'' | b'`' | b'\\' | b'<')
+}
+
+/// Whether `b[at..]` starts with a `name=` pair, not a comparison (`==`) or an arrow (`=>`).
+fn starts_cookie_pair(b: &[u8], at: usize, memo: &ScanMemo) -> bool {
+    let end = run_end(b, at, is_cookie_name);
+    if end == at || b.get(end) != Some(&b'=') || matches!(b.get(end + 1), Some(b'=' | b'>')) {
+        return false;
+    }
+    // `Optional[str]=None` is a type annotation; a bracketed cookie has a `;` after it.
+    !b[at..end].contains(&b'[') || b.get(cookie_stop(b, end, memo)) == Some(&b';')
+}
+
+/// A quote at `at`: plain, `$'…'`, or escaped as inside a JSON string, however deeply. Gives
+/// the quote byte, where the quoted text starts, and how deeply the quote is nested.
+fn opening_quote(b: &[u8], at: usize) -> Option<(u8, usize, u32)> {
+    if b.get(at) == Some(&b'$') && b.get(at + 1) == Some(&b'\'') {
+        return Some((b'\'', at + 2, 0));
+    }
+    let quote = run_end(b, at, |c| c == b'\\');
+    match b.get(quote) {
+        Some(&q @ (b'"' | b'\'')) => Some((q, quote + 1, (quote - at).trailing_ones())),
+        _ => None,
+    }
+}
+
+/// Whether a line ends at `at`, for real or as a JSON `\n` or `\r` (cookies hold neither).
+fn cookie_line_end(b: &[u8], at: usize) -> bool {
+    matches!(b[at], b'\n' | b'\r') || (b[at] == b'\\' && matches!(b.get(at + 1), Some(b'n' | b'r')))
+}
+
+/// Where the text quoted by `quote` ends, on this line: before the closing quote and the
+/// backslashes that escape it, or at the line's end if it was cut off. A quote nested more
+/// deeply than the opening one (more backslashes) is part of the value.
+fn quoted_end(b: &[u8], from: usize, quote: u8, level: u32) -> usize {
+    let mut j = from;
+    while j < b.len() && !cookie_line_end(b, j) {
+        if b[j] == quote {
+            // Escaped `n` times over, a quote carries `2^n - 1` backslashes, plus an even
+            // number of full escapes of any backslashes in the value before it.
+            let slashes = b[from..j].iter().rev().take_while(|&&c| c == b'\\').count();
+            let depth = slashes.trailing_ones();
+            if depth <= level {
+                return j - ((1usize << depth) - 1);
+            }
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Where the `[` list whose text starts at `from` closes, on this line.
+fn bracket_end(b: &[u8], from: usize) -> usize {
+    let (mut j, mut depth) = (from, 0usize);
+    while j < b.len() && !cookie_line_end(b, j) {
+        match b[j] {
+            b'[' => depth += 1,
+            b']' if depth == 0 => break,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Past the blanks and line breaks, real or JSON-encoded, between the parts of a list.
+fn list_gap(b: &[u8], mut at: usize) -> usize {
+    loop {
+        at = run_end(b, at, |c| c.is_ascii_whitespace());
+        if b.get(at) != Some(&b'\\') || !matches!(b.get(at + 1), Some(b'n' | b'r' | b't')) {
+            return at;
+        }
+        at += 2;
+    }
+}
+
+/// The next `;` or line end at or after `from`.
+fn cookie_stop(b: &[u8], from: usize, memo: &ScanMemo) -> usize {
+    if let Some((start, stop)) = memo.cookie.get() {
+        if (start..=stop).contains(&from) {
+            return stop;
+        }
+    }
+    let mut j = from;
+    while j < b.len() && b[j] != b';' && !cookie_line_end(b, j) {
+        j += 1;
+    }
+    memo.cookie.set(Some((from, j)));
+    j
+}
+
+/// Malformed pairs one header may step over, so text made to look like endless headers
+/// cannot make each of them read all the rest.
+const MAX_SKIPPED_PAIRS: usize = 16;
+
+/// The longest word taken for a cookie name after a pair that did not parse.
+const MAX_SKIPPED_NAME: usize = 256;
+
+/// Where the cookie pairs starting at `from` end, reading no further than `limit`. A pair that
+/// does not parse (`theme=dark mode`, JSON in a value) is stepped over to the next `;`, so it
+/// cannot expose the pairs after it.
+fn cookie_pairs_end(b: &[u8], from: usize, limit: usize, memo: &ScanMemo) -> usize {
+    let text = &b[..limit];
+    let blanks = |at: usize| run_end(text, at, |c| matches!(c, b' ' | b'\t'));
+    let (mut at, mut end, mut skipped) = (from, from, 0);
+    loop {
+        let name = run_end(text, at, is_cookie_name);
+        let parsed = match text.get(name) {
+            _ if name == at => None,
+            Some(b'=') if text.get(name + 1) == Some(&b'"') => {
+                let close = quoted_end(text, name + 2, b'"', 0);
+                Some(close + usize::from(text.get(close) == Some(&b'"')))
+            }
+            Some(b'=') => Some(run_end(text, name + 1, is_cookie_value)),
+            // A flag (`Secure`), not the next word of a sentence.
+            None | Some(b';' | b'\n' | b'\r' | b'"' | b'\'') => Some(name),
+            _ => None,
+        };
+        end = parsed.unwrap_or(end);
+        let rest = parsed.unwrap_or(at);
+        if text.get(rest) == Some(&b';') {
+            at = blanks(rest + 1);
+            continue;
+        }
+        // Something else follows: go on only if the next `;` leads to a pair or a flag.
+        let stop = cookie_stop(b, rest, memo);
+        skipped += 1;
+        if stop >= limit || b[stop] != b';' || skipped > MAX_SKIPPED_PAIRS {
+            return end;
+        }
+        at = blanks(stop + 1);
+        let near = &text[..text.len().min(at + MAX_SKIPPED_NAME)];
+        let word = run_end(near, at, |c| is_cookie_value(c) && c != b'=');
+        let paired = matches!(
+            text.get(word),
+            None | Some(b'=' | b';' | b'\n' | b'\r' | b'"' | b'\'')
+        );
+        if word == at || !paired {
+            return end;
+        }
+    }
+}
+
+/// The cookie strings of a header given as a list of quoted items, from just inside its `[`:
+/// first to last.
+fn cookie_list(b: &[u8], mut at: usize, memo: &ScanMemo) -> Option<(usize, usize)> {
+    let mut span: Option<(usize, usize)> = None;
+    while let Some((quote, from, level)) = opening_quote(b, list_gap(b, at)) {
+        if !starts_cookie_pair(b, from, memo) {
+            break;
+        }
+        let end = quoted_end(b, from, quote, level);
+        span = Some((span.map_or(from, |(first, _)| first), end));
+        // Past the closing quote, which carries `2^level - 1` backslashes.
+        let comma = list_gap(b, end + (1usize << level));
+        if b.get(comma) != Some(&b',') {
+            break;
+        }
+        at = comma + 1;
+    }
+    span
+}
+
+/// The value of a `Cookie:` or `Set-Cookie:` header, names included, since which pair is
+/// the session is anyone's guess. Only a value that starts with `name=` counts, so
+/// `cookie: string` and `cookie: Cookie::new()` are left alone.
+fn cookie_header(b: &[u8], i: usize, memo: &ScanMemo) -> Option<(usize, usize)> {
+    if !b.get(i..i + 6)?.eq_ignore_ascii_case(b"cookie") {
+        return None;
+    }
+    let blanks = |at: usize| run_end(b, at, |c| matches!(c, b' ' | b'\t'));
+    // The key can be quoted too (`"cookie": "…"`).
+    let key_end = opening_quote(b, i + 6).map_or(i + 6, |(_, after, _)| after);
+    let colon = blanks(key_end);
+    if b.get(colon) != Some(&b':') {
+        return None;
+    }
+    let at = blanks(colon + 1);
+    let (from, end) = if b.get(at) == Some(&b'[') {
+        let first = list_gap(b, at + 1);
+        if starts_cookie_pair(b, first, memo) {
+            // Unquoted, as Go prints a header: cookie text up to the list's `]`.
+            (first, bracket_end(b, first))
+        } else {
+            cookie_list(b, at + 1, memo)?
+        }
+    } else if let Some((quote, from, level)) = opening_quote(b, at) {
+        // A value in its own quotes is cookie text up to the closing one.
+        if !starts_cookie_pair(b, from, memo) {
+            return None;
+        }
+        (from, quoted_end(b, from, quote, level))
+    } else {
+        if !starts_cookie_pair(b, at, memo) {
+            return None;
+        }
+        // The quote the whole header sits in (`-H 'Cookie: …'`) only bounds the pairs: the
+        // same quote can sit around a sentence that mentions a cookie.
+        let set = i >= 4 && b[i - 4..i].eq_ignore_ascii_case(b"set-");
+        let header = if set { i - 4 } else { i };
+        let outer = header.checked_sub(1).map(|k| b[k]);
+        let limit = match outer {
+            Some(quote @ (b'"' | b'\'')) => {
+                let slashes = b[..header - 1].iter().rev().take_while(|&&c| c == b'\\');
+                quoted_end(b, at, quote, slashes.count().trailing_ones())
+            }
+            _ => b.len(),
+        };
+        (at, cookie_pairs_end(b, at, limit, memo))
+    };
+    (end >= from + MIN_COOKIE_BYTES).then_some((from, end))
+}
+
+/// How far back the word `curl` may sit from its `-b`: a copied browser request puts many
+/// headers in between.
+const CURL_REACH: usize = 8 * 1024;
+
+/// Whether `curl` was mentioned shortly before `i`. The scan only moves forward, so the text
+/// is searched once.
+fn curl_before(b: &[u8], i: usize, memo: &ScanMemo) -> bool {
+    let (mut at, mut last) = memo.curl.get();
+    while at + 4 <= i {
+        if &b[at..at + 4] == b"curl" {
+            last = Some(at + 4);
+        }
+        at += 1;
+    }
+    memo.curl.set((at, last));
+    last.and_then(|end| i.checked_sub(end))
+        .is_some_and(|gap| gap <= CURL_REACH)
+}
+
+/// The cookie string of a curl `-b` / `--cookie` argument. `-b` is common elsewhere
+/// (`git checkout -b`, `grep -b`), so it counts only shortly after `curl`; the value must be
+/// `name=…`, which leaves `-b cookies.txt` alone.
+fn cookie_flag(b: &[u8], i: usize, memo: &ScanMemo) -> Option<(usize, usize)> {
+    if !at_boundary(b, i) || (i > 0 && b[i - 1] == b'-') {
+        return None;
+    }
+    let long = b[i..].starts_with(b"--cookie");
+    let flag_end = if long {
+        i + 8
+    } else {
+        // `-b`, or a cluster of short flags that ends in it (`-sb`, `-sSLb`).
+        let letters = run_end(&b[..b.len().min(i + 8)], i + 1, |c| c.is_ascii_alphabetic());
+        if letters == i + 1 || b[letters - 1] != b'b' {
+            return None;
+        }
+        letters
+    };
+    let gap = if long && b.get(flag_end) == Some(&b'=') {
+        flag_end + 1
+    } else {
+        flag_end
+    };
+    let at = run_end(b, gap, |c| matches!(c, b' ' | b'\t'));
+    let (quote, from) = match opening_quote(b, at) {
+        Some((q, from, level)) => (Some((q, level)), from),
+        None => (None, at),
+    };
+    // Unquoted, the value needs a blank (or `=`) after the flag; a quote may touch it.
+    if at == flag_end && quote.is_none() {
+        return None;
+    }
+    if !starts_cookie_pair(b, from, memo) || !(long || curl_before(b, i, memo)) {
+        return None;
+    }
+    let end = match quote {
+        Some((q, level)) => quoted_end(b, from, q, level),
+        // Unquoted, the value is one shell word; a `;` at its end starts the next command.
+        None => {
+            let word = run_end(b, from, |c| c == b';' || is_cookie_value(c));
+            word - b[from..word]
+                .iter()
+                .rev()
+                .take_while(|&&c| c == b';')
+                .count()
+        }
+    };
+    (end >= from + MIN_COOKIE_BYTES).then_some((from, end))
+}
+
+/// Longest title shown to an agent or in a terminal. Some sources title a session with its
+/// whole first prompt: 80 KB of it, seen once.
+pub const MAX_TITLE_CHARS: usize = 200;
+
+/// A thread title as it leaves the index: one line, credentials redacted, capped.
+pub fn display_title(title: &str) -> String {
+    // Redacted before the lines are joined (a line's end bounds a cut-off value) and before
+    // the cap (a cut could strand half a key past its pattern).
+    let clean = redact_secrets(&strip_controls(title)).into_owned();
+    let mut flat = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((at, _)) = flat.char_indices().nth(MAX_TITLE_CHARS) {
+        flat.truncate(at);
+        flat.push('…');
+    }
+    flat
 }
 
 /// A SendGrid key: `SG.`, a 22-char id and a 43-char secret, base64url, joined by a dot.
@@ -1694,8 +2012,7 @@ fn water_fill(wants: &[usize], total: usize) -> Vec<usize> {
 /// `<reference_thread>` envelope. The attributes are stored text too: a title or path
 /// holding `</reference_thread>` is escaped like the body.
 fn envelope(detail: &search::ThreadDetail, body: &str, note: Option<&str>) -> String {
-    let title = detail.title.as_deref().unwrap_or("Untitled");
-    let title = redact_owned(strip_controls(title));
+    let title = display_title(detail.title.as_deref().unwrap_or("Untitled"));
     let project = strip_controls(detail.project_path.as_deref().unwrap_or(""));
     let mut head = format!(
         "<reference_thread source=\"{}\" title=\"{}\" project=\"{}\">",
@@ -2736,6 +3053,229 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(redact_secrets(input), want, "input: {input}");
         }
+    }
+
+    #[test]
+    fn cookie_strings_are_redacted() {
+        let mut wrong = Vec::new();
+        for (input, want) in [
+            (
+                "curl https://x.test -H 'accept: */*' -b 'sid=abc123def456; theme=dark' \\",
+                "curl https://x.test -H 'accept: */*' -b '[REDACTED]' \\",
+            ),
+            (
+                "curl --cookie \"sid=abc123def456\" x",
+                "curl --cookie \"[REDACTED]\" x",
+            ),
+            (
+                "curl --cookie=sid=abc123def456 x",
+                "curl --cookie=[REDACTED] x",
+            ),
+            ("curl -b $'sid=abc123def456' x", "curl -b $'[REDACTED]' x"),
+            (
+                "curl -H 'Cookie: sid=abc123def456; a=1' x",
+                "curl -H 'Cookie: [REDACTED]' x",
+            ),
+            (
+                "Cookie: sid=abc123def456; a=1\nAccept: x",
+                "Cookie: [REDACTED]\nAccept: x",
+            ),
+            (
+                "Set-Cookie: sid=abc123def456; Path=/; HttpOnly",
+                "Set-Cookie: [REDACTED]",
+            ),
+            (
+                r#"{"cookie": "sid=abc123def456; a=1", "x": 1}"#,
+                r#"{"cookie": "[REDACTED]", "x": 1}"#,
+            ),
+            (
+                r#"{"command":"curl -H \"Cookie: sid=abc123def456\" https://x.test/keep"}"#,
+                r#"{"command":"curl -H \"Cookie: [REDACTED]\" https://x.test/keep"}"#,
+            ),
+            (
+                r#"{"command":"curl -b \"sid=abc123def456\" https://x.test/keep"}"#,
+                r#"{"command":"curl -b \"[REDACTED]\" https://x.test/keep"}"#,
+            ),
+            (
+                r#"{"headers":"Cookie: sid=abc123def456\nAccept: */*"}"#,
+                r#"{"headers":"Cookie: [REDACTED]\nAccept: */*"}"#,
+            ),
+            (
+                r#"{\"cookie\": \"sid=abc123def456\"}"#,
+                r#"{\"cookie\": \"[REDACTED]\"}"#,
+            ),
+            (
+                "the cookie: sid=abc123def456 was rejected",
+                "the cookie: [REDACTED] was rejected",
+            ),
+            // Unquoted `-b`, after `curl` on an earlier line or the same one.
+            (
+                "curl -b sid=abc123def456 https://x.test",
+                "curl -b [REDACTED] https://x.test",
+            ),
+            ("curl -b sid=abc123def456; ls", "curl -b [REDACTED]; ls"),
+            (
+                "curl https://x.test \\\n  -H 'a: b' \\\n  -b 'sid=abc123def456'",
+                "curl https://x.test \\\n  -H 'a: b' \\\n  -b '[REDACTED]'",
+            ),
+            // A header given as a list, as Node logs `set-cookie`.
+            (
+                r#"{"set-cookie":["sid=abc123def456; Path=/; HttpOnly"]}"#,
+                r#"{"set-cookie":["[REDACTED]"]}"#,
+            ),
+            (
+                "'set-cookie': [\n    'sid=abc123def456; Path=/',\n    'b=def456abc123'\n  ]",
+                "'set-cookie': [\n    '[REDACTED]'\n  ]",
+            ),
+            // A pair that does not parse must not expose the ones after it.
+            (
+                r#"Cookie: prefs={"a":1}; sid=abc123def456"#,
+                "Cookie: [REDACTED]",
+            ),
+            (
+                "Cookie: theme=dark mode; sid=abc123def456",
+                "Cookie: [REDACTED]",
+            ),
+            ("Cookie: a=1; b&c=2; sid=abc123def456", "Cookie: [REDACTED]"),
+            ("Cookie: a[b]=1; sid=abc123def456", "Cookie: [REDACTED]"),
+            (
+                r#"{"command":"curl -H \"Cookie: p=\\\"x\\\"; sid=abc123def456\" u"}"#,
+                r#"{"command":"curl -H \"Cookie: [REDACTED]\" u"}"#,
+            ),
+            (
+                "Set-Cookie: sid=abc123def456; Expires=Wed, 21 Oct 2015 07:28:00 GMT; HttpOnly",
+                "Set-Cookie: [REDACTED]",
+            ),
+            // Go prints a header as an unquoted list.
+            (
+                "map[Accept:[*/*] Cookie:[sid=abc123def456; theme=dark] User-Agent:[x]]",
+                "map[Accept:[*/*] Cookie:[[REDACTED]] User-Agent:[x]]",
+            ),
+            (
+                "Set-Cookie:[sid=abc123def456; Path=/; HttpOnly]",
+                "Set-Cookie:[[REDACTED]]",
+            ),
+            (
+                "map[Set-Cookie:[a[b]=1; Path=/ sid=abc123def456] Date:[x]]",
+                "map[Set-Cookie:[[REDACTED]] Date:[x]]",
+            ),
+            // `b` at the end of a flag cluster, or touching its quote.
+            (
+                "curl -sb 'sid=abc123def456' https://x.test",
+                "curl -sb '[REDACTED]' https://x.test",
+            ),
+            (
+                "curl -b'sid=abc123def456' https://x.test",
+                "curl -b'[REDACTED]' https://x.test",
+            ),
+            (
+                r#"curl -b"sid=abc123def456" https://x.test"#,
+                r#"curl -b"[REDACTED]" https://x.test"#,
+            ),
+            // JSON inside a JSON string.
+            (
+                r#"{\\\"cookie\\\": \\\"sid=abc123def456\\\", \\\"x\\\": 1}"#,
+                r#"{\\\"cookie\\\": \\\"[REDACTED]\\\", \\\"x\\\": 1}"#,
+            ),
+            (
+                r#"-H \\\"Cookie: sid=abc123def456; a=1\\\" https://x.test/keep"#,
+                r#"-H \\\"Cookie: [REDACTED]\\\" https://x.test/keep"#,
+            ),
+            // The quote a sentence sits in bounds the pairs; it is not all cookie.
+            (
+                r#"{"text":"cookie: sid=abc123def456 was rejected, then I moved to port 5433"}"#,
+                r#"{"text":"cookie: [REDACTED] was rejected, then I moved to port 5433"}"#,
+            ),
+        ] {
+            for text in [input, want] {
+                let got = redact_secrets(text);
+                if got != want {
+                    wrong.push(format!("{text:?} -> {got:?}"));
+                }
+            }
+            // Snippets cut text anywhere: no panic, and a whole value never shows.
+            for (cut, _) in input.char_indices() {
+                let got = redact_secrets(&input[..cut]);
+                for value in ["abc123def456", "def456abc123"] {
+                    if !want.contains(value) && got.contains(value) {
+                        wrong.push(format!("cut {:?} -> {got:?}", &input[..cut]));
+                    }
+                }
+            }
+        }
+        for clean in [
+            r#""Cookie: a=1 pair in the docs""#,
+            "cookie: req=>req.headers.cookie,",
+            "def f(cookie: Optional[str]=None, x=1):",
+            "cookie: session==expected_value",
+            "grep -b 'timeout=30 seconds' app.log",
+            r#"{"cookie": []}"#,
+            "cookie: [name: string, value: string]",
+            "docker build -qb 'key=value-long-enough'",
+            "git checkout -b 'feature/x'",
+            "git switch -b main",
+            "curl -b cookies.txt https://x.test",
+            "curl --cookie-jar jar.txt https://x.test",
+            "docker build -b 'x'",
+            "cookie: string;",
+            "let cookie: Cookie::parse(raw)",
+            "the cookie: a=1 pair",
+            "Cookie: [REDACTED]",
+        ] {
+            if !matches!(redact_secrets(clean), Cow::Borrowed(_)) {
+                wrong.push(format!("clean {clean:?} -> {:?}", redact_secrets(clean)));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Text built to look like endless headers, each of which would read all the rest.
+    #[test]
+    fn many_cookie_headers_redact_in_linear_time() {
+        let flood = |piece: &str| piece.repeat((1 << 20) / piece.len());
+        let mut texts: Vec<String> = [
+            "cookie: a=1 ",
+            "cookie:a=1;&=;",
+            "cookie:a[=",
+            "cookie:[a=1 ",
+            "'cookie: a=1 ",
+            r#"\\\"cookie: a=1 "#,
+            "set-cookie: ['a=1' ",
+            "curl -b a=1 ",
+        ]
+        .into_iter()
+        .map(flood)
+        .collect();
+        // Every header looks ahead to the one `;`, and past it to the same long word.
+        texts.push(format!(
+            "{};{} ",
+            "cookie:a=1 ".repeat(40_000),
+            "x".repeat(1 << 19)
+        ));
+        for text in texts {
+            let started = std::time::Instant::now();
+            redact_secrets(&text);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{:?}… took {:?}",
+                &text[..24],
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn a_title_is_one_short_redacted_line() {
+        let long = format!(
+            "curl 'https://x.test/a' \\\n  -b 'sid={}' \\\n  {}",
+            "a1".repeat(40),
+            "word ".repeat(100)
+        );
+        let shown = display_title(&long);
+        assert!(!shown.contains('\n') && !shown.contains("a1a1"), "{shown}");
+        assert!(shown.contains("-b '[REDACTED]'"), "{shown}");
+        assert_eq!(shown.chars().count(), MAX_TITLE_CHARS + 1);
+        assert_eq!(display_title("index tuning"), "index tuning");
     }
 
     #[test]
