@@ -144,7 +144,12 @@ export function ThreadView() {
     staleTime: Infinity,
   });
   const canLaunchCli = cliLaunch.data ?? CAN_LAUNCH_CLI_FALLBACK;
-  const canResume = canLaunchCli && (data?.source === "claude_code" || data?.source === "codex");
+  const canResume =
+    canLaunchCli &&
+    (data?.source === "claude_code" ||
+      data?.source === "codex" ||
+      data?.source === "opencode" ||
+      data?.source === "antigravity");
   const resume = useMutation({ mutationFn: () => api.resumeThread(threadId as number) });
   const addToChat = useMutation({
     // Chat context is re-sent every turn, so ask for a compact pack (see store/chat.ts).

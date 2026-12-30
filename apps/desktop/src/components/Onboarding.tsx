@@ -558,7 +558,13 @@ function IndexStep() {
 
 /** Agents listed here (the ones with an MCP entry) whose hook system Callimachus can add
  *  memory hooks to. GitHub Copilot has hooks but no MCP row, so its switch is in Settings. */
-const HOOK_AGENT_IDS: readonly string[] = ["codex", "gemini", "cursor"] satisfies HookAgentId[];
+const HOOK_AGENT_IDS: readonly string[] = [
+  "codex",
+  "gemini",
+  "cursor",
+  "opencode",
+  "antigravity",
+] satisfies HookAgentId[];
 
 const AFTER_CONNECT: Record<string, string> = {
   codex:
@@ -566,6 +572,8 @@ const AFTER_CONNECT: Record<string, string> = {
   gemini: "New Gemini CLI sessions pick up the server and the hooks.",
   cursor:
     "Reload Cursor's MCP config (or restart it) to pick up the server. New chats get the memory hooks, but Cursor does not wait for them: the first chat after Cursor starts, while its hooks load, or a first prompt sent right away can miss the memory.",
+  opencode: "Restart OpenCode so new sessions pick up the MCP server and the Callimachus plugin.",
+  antigravity: "New Antigravity CLI sessions pick up the MCP server and hooks.json automatically.",
 };
 
 /** Step 2: Claude Code's own integration, and for each other agent this machine has, the
@@ -614,8 +622,8 @@ function AgentsStep({
     <div className="space-y-3">
       {nothingFound ? (
         <p className="text-[13px] leading-normal text-muted-foreground">
-          No supported agent is set up on this machine yet. Install Claude Code, Codex, Cursor or
-          Gemini CLI and come back here, or skip this step.
+          No supported agent is set up on this machine yet. Install Claude Code, Codex, Cursor,
+          Gemini CLI, OpenCode or Antigravity and come back here, or skip this step.
         </p>
       ) : (
         <ul className="divide-y divide-border rounded-lg border">

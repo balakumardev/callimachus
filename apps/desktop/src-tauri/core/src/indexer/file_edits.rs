@@ -76,6 +76,7 @@ fn is_shell_verb(verb: &str) -> bool {
         verb,
         "bash"
             | "shell"
+            | "runcommand"
             | "runshellcommand"
             | "runshell"
             | "executecommand"
@@ -166,6 +167,7 @@ pub fn edits_of(tool_name: &str, text: &str) -> Vec<(String, Op)> {
             Some(Value::Object(o)) => o
                 .get("command")
                 .or_else(|| o.get("cmd"))
+                .or_else(|| o.get("CommandLine"))
                 .map(|c| match c {
                     Value::Array(parts) => {
                         let argv: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
@@ -185,7 +187,9 @@ pub fn edits_of(tool_name: &str, text: &str) -> Vec<(String, Op)> {
                     other => other.as_str().unwrap_or_default().to_string(),
                 })
                 .unwrap_or_default(),
-            _ => json_string_after(args, "command").unwrap_or_else(|| args.to_string()),
+            _ => json_string_after(args, "command")
+                .or_else(|| json_string_after(args, "CommandLine"))
+                .unwrap_or_else(|| args.to_string()),
         };
         for (p, op) in shell_paths(&command) {
             push(&mut out, &p, op);
@@ -206,7 +210,7 @@ pub fn call_cwd(tool_name: &str, text: &str) -> Option<String> {
     if !is_shell_verb(&verb_of(tool_name)) {
         return None;
     }
-    ["workdir", "cwd", "directory"]
+    ["workdir", "cwd", "Cwd", "directory"]
         .into_iter()
         .find_map(|key| json_string_after(text, key))
         .map(|d| d.trim().to_string())
@@ -226,6 +230,7 @@ const PATH_KEYS: &[&str] = &[
     "file_path",
     "notebook_path",
     "path",
+    "Path",
     "filePath",
     "absolute_path",
     "target_file",

@@ -61,10 +61,13 @@
 //!   sub-second mtime, [`wal_change_state`]), and a pass that could only open the DB
 //!   `immutable=1` (blind to the `-wal`) while the `-wal` holds frames reads nothing.
 //!
-//! Not read: tool output and reasoning text, blobs and media, shell / skill / compaction
-//! text (and the usage of compaction requests), channel databases (`opencode-<channel>.db`),
-//! `OPENCODE_DB`, and Kilo CLI's `kilo.db`.
+//! Not read: reasoning text, blobs and media, shell / skill / compaction text (and the usage
+//! of compaction requests), channel databases (`opencode-<channel>.db`), `OPENCODE_DB`, and
+//! Kilo CLI's `kilo.db`. Tool calls and tool results (including tool errors, capped via
+//! `cap_tool_text`) ARE indexed across V2, V1 and JSON layouts so `file_edits`, commit
+//! linking and recurring-issue mining work identically to Claude Code.
 
+use super::claude::cap_tool_text;
 use super::common::{
     begin_file, count_file, count_line, count_malformed, count_skipped, read_json, truncate_title,
 };
@@ -92,8 +95,8 @@ type SessionRow = (
     Option<i64>,
 );
 
-/// A message assembled from its text parts:
-/// (message id, role, time_created, text parts).
+/// A message assembled from its raw part JSON payloads:
+/// (message id, role, time_created, part json strings).
 type GroupedMessage = (String, Option<String>, Option<i64>, Vec<String>);
 
 /// OpenCode data root. Honors OPENCODE_DATA_DIR (first entry of its list),
@@ -562,9 +565,133 @@ const SKIPPED_V2_MESSAGES: &[&str] = &[
     "location-switched",
 ];
 
-/// Assistant content types other than `text`, skipped on purpose (v2.2.7
+/// Assistant content types other than `text` and `tool`, skipped on purpose (v2.2.7
 /// `AssistantContent`: text, reasoning, tool).
-const SKIPPED_V2_PARTS: &[&str] = &["reasoning", "tool"];
+const SKIPPED_V2_PARTS: &[&str] = &["reasoning"];
+
+/// Emit one OpenCode tool part (V2 `session_part` / inline `content`, V1 `part`, or JSON
+/// `part`) as an assistant tool-call row (`"<name>: <input>"`) followed by a capped `tool`
+/// result/error row when output is present. Returns the assistant tool-call message index.
+fn push_tool_part(thread: &mut ParsedThread, part: &Value, ts: Option<i64>) -> Option<usize> {
+    let name = part
+        .get("name")
+        .or_else(|| part.get("tool"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let state = part.get("state");
+    let input_json = state
+        .and_then(|s| s.get("input"))
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
+        .unwrap_or_else(|| "{}".into());
+    let call_idx = thread.messages.len();
+    thread.messages.push(ParsedMessage {
+        role: "assistant".into(),
+        text: cap_tool_text(&format!("{name}: {input_json}")),
+        tool_name: Some(name.to_string()),
+        ts,
+    });
+
+    if let Some(output) = tool_part_output(state) {
+        thread.messages.push(ParsedMessage {
+            role: "tool".into(),
+            text: cap_tool_text(&output),
+            tool_name: Some(name.to_string()),
+            ts,
+        });
+    }
+    Some(call_idx)
+}
+
+/// Extract the output or error text from an OpenCode tool part's `state` object.
+fn tool_part_output(state: Option<&Value>) -> Option<String> {
+    let state = state?;
+    let is_error = state.get("status").and_then(Value::as_str) == Some("error");
+    if is_error {
+        if let Some(err) = tool_error_text(state.get("error")) {
+            return Some(err);
+        }
+    }
+    // V2: `state.content` is an array of `{type: "text", text}` items (or a plain string).
+    if let Some(content) = state.get("content") {
+        if let Some(arr) = content.as_array() {
+            let mut texts = Vec::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        texts.push(t.to_string());
+                    }
+                }
+            }
+            if !texts.is_empty() {
+                return Some(texts.join("\n"));
+            }
+        } else if let Some(s) = content.as_str() {
+            let s = s.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    // V1 / JSON: `state.output` is a plain string.
+    if let Some(s) = state.get("output").and_then(Value::as_str) {
+        let s = s.trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    tool_error_text(state.get("error"))
+}
+
+fn tool_error_text(err: Option<&Value>) -> Option<String> {
+    let err = err?;
+    if let Some(s) = err.as_str() {
+        let s = s.trim();
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    if let Some(msg) = err.get("message").and_then(Value::as_str) {
+        let msg = msg.trim();
+        if !msg.is_empty() {
+            return Some(msg.to_string());
+        }
+    }
+    let s = serde_json::to_string(err).ok()?;
+    let s = s.trim();
+    (!s.is_empty() && s != "null" && s != "{}").then(|| s.to_string())
+}
+
+/// Flush buffered text parts as one message, updating `first_idx` if not yet set.
+fn flush_texts(
+    thread: &mut ParsedThread,
+    role: &str,
+    texts: &mut Vec<String>,
+    ts: Option<i64>,
+    first_idx: &mut Option<usize>,
+    first_user: &mut Option<String>,
+) {
+    if texts.is_empty() {
+        return;
+    }
+    let text = texts.join("\n");
+    texts.clear();
+    if text.is_empty() {
+        return;
+    }
+    if role == "user" && first_user.is_none() {
+        *first_user = Some(text.clone());
+    }
+    let idx = thread.messages.len();
+    if first_idx.is_none() {
+        *first_idx = Some(idx);
+    }
+    thread.messages.push(ParsedMessage {
+        role: role.to_string(),
+        text,
+        tool_name: None,
+        ts,
+    });
+}
 
 /// Whether the row `id` at `seq` of a fork is its copy of a parent row. `projectFork` starts a
 /// fork with the parent's settled rows, copied with the same `seq`, `time_created` and `data`
@@ -642,18 +769,29 @@ fn v2_thread(
         };
         count_line();
         let ts = ts_ms.map(|ms| ms / 1000);
-        let (role, text, usage) = match kind.as_deref() {
-            Some("user") => (
-                "user",
-                data.get("text")
+        match kind.as_deref() {
+            Some("user") => {
+                let text = data
+                    .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .trim()
-                    .to_string(),
-                None,
-            ),
+                    .to_string();
+                if !text.is_empty() {
+                    if first_user.is_none() {
+                        first_user = Some(text.clone());
+                    }
+                    thread.messages.push(ParsedMessage {
+                        role: "user".to_string(),
+                        text,
+                        tool_name: None,
+                        ts,
+                    });
+                }
+            }
             Some("assistant") => {
                 let mut texts = Vec::new();
+                let mut first_idx: Option<usize> = None;
                 if let Some(stmt) = part_stmt.as_mut() {
                     let mut q = stmt.query([&msg_id])?;
                     while let Some(r) = q.next()? {
@@ -661,16 +799,42 @@ fn v2_thread(
                             count_malformed();
                             continue;
                         };
-                        if part_type.as_deref() != Some("text") {
-                            count_skipped("part:", part_type.as_deref(), SKIPPED_V2_PARTS);
-                            continue;
-                        }
-                        match lenient(r.get::<_, Option<String>>(1))?
-                            .flatten()
-                            .and_then(|d| serde_json::from_str::<Value>(&d).ok())
-                        {
-                            Some(part) => push_text(&mut texts, &part),
-                            None => count_malformed(),
+                        match part_type.as_deref() {
+                            Some("text") => {
+                                match lenient(r.get::<_, Option<String>>(1))?
+                                    .flatten()
+                                    .and_then(|d| serde_json::from_str::<Value>(&d).ok())
+                                {
+                                    Some(part) => push_text(&mut texts, &part),
+                                    None => count_malformed(),
+                                }
+                            }
+                            Some("tool") => {
+                                flush_texts(
+                                    &mut thread,
+                                    "assistant",
+                                    &mut texts,
+                                    ts,
+                                    &mut first_idx,
+                                    &mut first_user,
+                                );
+                                match lenient(r.get::<_, Option<String>>(1))?
+                                    .flatten()
+                                    .and_then(|d| serde_json::from_str::<Value>(&d).ok())
+                                {
+                                    Some(part) => {
+                                        if let Some(idx) = push_tool_part(&mut thread, &part, ts) {
+                                            if first_idx.is_none() {
+                                                first_idx = Some(idx);
+                                            }
+                                        }
+                                    }
+                                    None => count_malformed(),
+                                }
+                            }
+                            other => {
+                                count_skipped("part:", other, SKIPPED_V2_PARTS);
+                            }
                         }
                     }
                 }
@@ -680,13 +844,34 @@ fn v2_thread(
                     .into_iter()
                     .flatten()
                 {
-                    let item_type = item.get("type").and_then(Value::as_str);
-                    if item_type == Some("text") {
-                        push_text(&mut texts, item);
-                    } else {
-                        count_skipped("part:", item_type, SKIPPED_V2_PARTS);
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text") => push_text(&mut texts, item),
+                        Some("tool") => {
+                            flush_texts(
+                                &mut thread,
+                                "assistant",
+                                &mut texts,
+                                ts,
+                                &mut first_idx,
+                                &mut first_user,
+                            );
+                            if let Some(idx) = push_tool_part(&mut thread, item, ts) {
+                                if first_idx.is_none() {
+                                    first_idx = Some(idx);
+                                }
+                            }
+                        }
+                        other => count_skipped("part:", other, SKIPPED_V2_PARTS),
                     }
                 }
+                flush_texts(
+                    &mut thread,
+                    "assistant",
+                    &mut texts,
+                    ts,
+                    &mut first_idx,
+                    &mut first_user,
+                );
                 // A fork's copy keeps its text (the fork shows the whole conversation) but not
                 // its usage while the parent's thread counts it.
                 let usage = if copies_counted && is_fork_copy(&msg_id, seq) {
@@ -694,31 +879,13 @@ fn v2_thread(
                 } else {
                     v2_usage(&data)
                 };
-                ("assistant", texts.join("\n"), usage)
+                if let Some(u) = usage {
+                    thread.attach_usage(first_idx, u);
+                }
             }
             other => {
                 count_skipped("message:", other, SKIPPED_V2_MESSAGES);
-                continue;
             }
-        };
-        if text.is_empty() {
-            // A step of tool calls only: its tokens still count.
-            if let Some(u) = usage {
-                thread.attach_usage(None, u);
-            }
-            continue;
-        }
-        if role == "user" && first_user.is_none() {
-            first_user = Some(text.clone());
-        }
-        thread.messages.push(ParsedMessage {
-            role: role.to_string(),
-            text,
-            tool_name: None,
-            ts,
-        });
-        if let Some(u) = usage {
-            thread.attach_usage(Some(thread.messages.len() - 1), u);
         }
     }
     let ParsedThread {
@@ -771,20 +938,19 @@ fn db_thread(
     })
 }
 
-/// Build one session's thread from the V1 SQLite DB. None when it has no text messages.
+/// Build one session's thread from the V1 SQLite DB. None when it has no messages.
 fn sqlite_thread(ro: &Connection, row: &SessionRow) -> Result<Option<ParsedThread>> {
     let session_id = &row.0;
     let mut msg_stmt = ro.prepare_cached(
-        "SELECT m.id, json_extract(m.data, '$.role'), m.time_created,
-                json_extract(p.data, '$.text')
+        "SELECT m.id, json_extract(m.data, '$.role'), m.time_created, p.data
          FROM message m
          JOIN part p ON p.message_id = m.id
-         WHERE m.session_id = ?1 AND json_extract(p.data, '$.type') = 'text'
+         WHERE m.session_id = ?1 AND json_extract(p.data, '$.type') IN ('text', 'tool')
          ORDER BY m.time_created, m.id, p.id",
     )?;
 
-    // Every assistant message's usage, in the text query's order: a message with no text part
-    // is missing from that query but spent tokens all the same.
+    // Every assistant message's usage, in the message query's order: a message with no text or
+    // tool part is missing from that query but spent tokens all the same.
     let mut usage_stmt = ro.prepare_cached(
         "SELECT id, time_created, data FROM message
          WHERE session_id = ?1 AND json_extract(data, '$.role') = 'assistant'
@@ -807,36 +973,30 @@ fn sqlite_thread(ro: &Connection, row: &SessionRow) -> Result<Option<ParsedThrea
         .collect();
     let mut spent = spent.into_iter().peekable();
 
-    // Group text parts by message id, concatenating with \n.
+    // Group raw part payloads by message id, preserving part order.
     let rows = msg_stmt.query_map(params![session_id], |r| {
         Ok((
             r.get::<_, String>(0)?,         // message id
             r.get::<_, Option<String>>(1)?, // role
             r.get::<_, Option<i64>>(2)?,    // time_created
-            r.get::<_, Option<String>>(3)?, // text
+            r.get::<_, Option<String>>(3)?, // part JSON
         ))
     })?;
 
     let mut grouped: Vec<GroupedMessage> = Vec::new();
     for row in rows {
-        let (msg_id, role, ts, text) = row?;
+        let (msg_id, role, ts, raw_part) = row?;
         if let Some(last) = grouped.last_mut() {
             if last.0 == msg_id {
-                if let Some(t) = text {
-                    let t = t.trim().to_string();
-                    if !t.is_empty() {
-                        last.3.push(t);
-                    }
+                if let Some(p) = raw_part {
+                    last.3.push(p);
                 }
                 continue;
             }
         }
         let mut parts = Vec::new();
-        if let Some(t) = text {
-            let t = t.trim().to_string();
-            if !t.is_empty() {
-                parts.push(t);
-            }
+        if let Some(p) = raw_part {
+            parts.push(p);
         }
         grouped.push((msg_id, role, ts, parts));
     }
@@ -846,7 +1006,7 @@ fn sqlite_thread(ro: &Connection, row: &SessionRow) -> Result<Option<ParsedThrea
     let mut first_user: Option<String> = None;
 
     for (msg_id, role, ts_ms, parts) in grouped {
-        // Usage of the text-less messages ordered before this one goes on the last message.
+        // Usage of messages ordered before this one goes on the last message.
         while let Some((id, at, _)) = spent.peek() {
             if (*at, id.as_str()) >= (ts_ms, msg_id.as_str()) {
                 break;
@@ -864,23 +1024,44 @@ fn sqlite_thread(ro: &Connection, row: &SessionRow) -> Result<Option<ParsedThrea
                 continue;
             }
         };
-        let text = parts.join("\n");
-        let at = if text.is_empty() {
-            None
-        } else {
-            if role == "user" && first_user.is_none() {
-                first_user = Some(text.clone());
+        let ts = ts_ms.map(|ms| ms / 1000);
+        let mut texts = Vec::new();
+        let mut first_idx: Option<usize> = None;
+        for raw in parts {
+            let Ok(part) = serde_json::from_str::<Value>(&raw) else {
+                count_malformed();
+                continue;
+            };
+            match part.get("type").and_then(Value::as_str) {
+                Some("text") => push_text(&mut texts, &part),
+                Some("tool") => {
+                    flush_texts(
+                        &mut thread,
+                        role,
+                        &mut texts,
+                        ts,
+                        &mut first_idx,
+                        &mut first_user,
+                    );
+                    if let Some(idx) = push_tool_part(&mut thread, &part, ts) {
+                        if first_idx.is_none() {
+                            first_idx = Some(idx);
+                        }
+                    }
+                }
+                _ => {}
             }
-            thread.messages.push(ParsedMessage {
-                role: role.to_string(),
-                text,
-                tool_name: None,
-                ts: ts_ms.map(|ms| ms / 1000),
-            });
-            Some(thread.messages.len() - 1)
-        };
+        }
+        flush_texts(
+            &mut thread,
+            role,
+            &mut texts,
+            ts,
+            &mut first_idx,
+            &mut first_user,
+        );
         if let Some(u) = own {
-            thread.attach_usage(at, u);
+            thread.attach_usage(first_idx, u);
         }
     }
     for (_, _, u) in spent {
@@ -1027,27 +1208,10 @@ fn session_thread(root: &Path, session: &Value, session_id: String) -> Option<Pa
             max_ts = Some(max_ts.map_or(ts, |m: i64| m.max(ts)));
         }
         let message_id = msg.get("id").and_then(Value::as_str).unwrap_or_default();
-        let text = read_parts_text(root, message_id);
-        let text = text.trim().to_string();
         let usage = message_usage(&msg);
-        if text.is_empty() {
-            // A turn of tool calls only: its tokens still count.
-            if let Some(u) = usage {
-                thread.attach_usage(None, u);
-            }
-            continue;
-        }
-        if role == "user" && first_user.is_none() {
-            first_user = Some(text.clone());
-        }
-        thread.messages.push(ParsedMessage {
-            role: role.to_string(),
-            text,
-            tool_name: None,
-            ts,
-        });
+        let first_idx = ingest_json_parts(&mut thread, root, message_id, role, ts, &mut first_user);
         if let Some(u) = usage {
-            thread.attach_usage(Some(thread.messages.len() - 1), u);
+            thread.attach_usage(first_idx, u);
         }
     }
     let ParsedThread {
@@ -1128,40 +1292,48 @@ fn token_usage(model: &str, t: &Value) -> Option<MsgUsage> {
     (u.input + u.output + u.cache_write + u.cache_read > 0).then_some(u)
 }
 
-/// Concatenate the text of all `type:"text"` parts of a message, ordered by file.
-fn read_parts_text(root: &Path, message_id: &str) -> String {
+/// Ingest `text` and `tool` parts of a JSON-tree message in file order.
+fn ingest_json_parts(
+    thread: &mut ParsedThread,
+    root: &Path,
+    message_id: &str,
+    role: &str,
+    ts: Option<i64>,
+    first_user: &mut Option<String>,
+) -> Option<usize> {
     if message_id.is_empty() {
-        return String::new();
+        return None;
     }
     let part_dir = root.join("part").join(message_id);
     let mut files = read_dir_sorted(&part_dir);
     files.sort();
-    let mut out = Vec::new();
+    let mut texts = Vec::new();
+    let mut first_idx: Option<usize> = None;
     for pf in files {
         let Some(part) = read_json(&pf) else {
             count_malformed();
             continue;
         };
-        let kind = part.get("type").and_then(Value::as_str);
-        if kind == Some("text") {
-            if let Some(t) = part.get("text").and_then(Value::as_str) {
-                let t = t.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => push_text(&mut texts, &part),
+            Some("tool") => {
+                flush_texts(thread, role, &mut texts, ts, &mut first_idx, first_user);
+                if let Some(idx) = push_tool_part(thread, &part, ts) {
+                    if first_idx.is_none() {
+                        first_idx = Some(idx);
+                    }
                 }
             }
-        } else {
-            count_skipped("part:", kind, SKIPPED_PARTS);
+            kind => count_skipped("part:", kind, SKIPPED_PARTS),
         }
     }
-    out.join("\n")
+    flush_texts(thread, role, &mut texts, ts, &mut first_idx, first_user);
+    first_idx
 }
 
-/// Part types of the JSON tree skipped on purpose (the parse canary, `parse_health`): tool
-/// calls and their output, step markers, reasoning, attached files, patches and snapshots.
-/// Only `text` parts are indexed; the SQLite path selects them in SQL.
+/// Part types of the JSON tree skipped on purpose (the parse canary, `parse_health`):
+/// step markers, reasoning, attached files, patches and snapshots.
 const SKIPPED_PARTS: &[&str] = &[
-    "tool",
     "step-start",
     "step-finish",
     "reasoning",
@@ -1507,7 +1679,8 @@ mod tests {
             scan_sqlite(&mut conn, &src, &mut || {}).unwrap()
         });
         assert_eq!((report.threads_indexed, report.errors), (3, 0));
-        assert_eq!(report.messages_indexed, 5 + 2 + 1);
+        // 5 text rows + 4 tool rows (2 calls + 2 results) in ses_main, 2 in ses_child, 1 in ses_fork.
+        assert_eq!(report.messages_indexed, 9 + 2 + 1);
         assert_eq!((stats.lines, stats.malformed_lines), (14, 0));
         assert_eq!((stats.files, stats.files_with_zero_messages), (3, 0));
         assert_eq!(
@@ -1533,12 +1706,20 @@ mod tests {
             vec![
                 row("user", "index the v2 store", None),
                 row("assistant", "inline answer", Some([10, 6, 20, 100])),
+                row("assistant", r#"bash: {"command":"ls"}"#, None),
+                row("tool", "tool output text", None),
                 row("assistant", "parts one\nparts two", Some([20, 6, 0, 0])),
                 row(
                     "assistant",
                     "part first\npart second\nthen inline",
-                    Some([30 + 40, 7 + 8, 0, 0])
+                    Some([30, 7, 0, 0])
                 ),
+                row(
+                    "assistant",
+                    r#"bash: {"command":"ls"}"#,
+                    Some([40, 8, 0, 0])
+                ),
+                row("tool", "more tool output", None),
                 row("assistant", "legacy keyed text", Some([50, 9, 0, 0])),
             ]
         );
@@ -1547,9 +1728,11 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        for left_out in ["tool output", "reasoning", "synthetic", "compaction"] {
+        for left_out in ["reasoning", "synthetic", "compaction"] {
             assert!(!all_text.contains(left_out), "{left_out} in {all_text}");
         }
+        assert!(all_text.contains("tool output text"));
+        assert!(all_text.contains("more tool output"));
 
         let (_, title, sub) = thread_meta(&conn, "ses_main");
         assert_eq!((title.as_deref(), sub), (Some("V2 main"), false));
@@ -1569,7 +1752,7 @@ mod tests {
         // The usage backfill's reader takes the same branch, and a missing id is no error.
         let ro = open_external_readonly(&src).unwrap();
         let t = sqlite_session_thread(&ro, "ses_main").unwrap().unwrap();
-        assert_eq!((t.messages.len(), t.usage.len()), (5, 4));
+        assert_eq!((t.messages.len(), t.usage.len()), (9, 5));
         assert!(sqlite_session_thread(&ro, "ses_gone").unwrap().is_none());
 
         let again = scan_sqlite(&mut conn, &src, &mut || {}).unwrap();
@@ -2437,9 +2620,91 @@ mod tests {
                 (
                     1,
                     Some("claude-sonnet-4-5".into()),
-                    [Some(17), Some(9), Some(20), Some(150)]
+                    [Some(10), Some(6), Some(20), Some(100)]
+                ),
+                (
+                    2,
+                    Some("claude-sonnet-4-5".into()),
+                    [Some(7), Some(3), Some(0), Some(50)]
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn v2_tool_calls_populate_file_edits_and_tool_errors() {
+        let dir = TestDir::new("oc_v2_tools_edits");
+        let src = dir.with_file_name("opencode.db");
+        {
+            let c = Connection::open(&src).unwrap();
+            c.execute_batch(V2_DDL).unwrap();
+            c.execute_batch(PARTS_DDL).unwrap();
+            session(&c, "ses_tools", Some("Edit + error"), None, None);
+            message(&c, "m1", "ses_tools", 0, "user", user("patch foo.rs"));
+            message(
+                &c,
+                "m2",
+                "ses_tools",
+                1,
+                "assistant",
+                assistant(json!([]), None),
+            );
+            part(
+                &c,
+                "m2",
+                "ses_tools",
+                0,
+                json!({
+                    "type": "tool", "id": "t1", "name": "edit",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "/repo/src/foo.rs", "oldString": "a", "newString": "b"},
+                        "content": [{"type": "text", "text": "applied edit"}]
+                    }
+                }),
+            );
+            part(
+                &c,
+                "m2",
+                "ses_tools",
+                1,
+                json!({
+                    "type": "tool", "id": "t2", "name": "bash",
+                    "state": {
+                        "status": "error",
+                        "input": {"command": "cargo test"},
+                        "error": {"type": "ToolError", "message": "error[E0425]: cannot find value"}
+                    }
+                }),
+            );
+        }
+        let mut conn = crate::db::open(&dir).unwrap();
+        let report = scan_sqlite(&mut conn, &src, &mut || {}).unwrap();
+        assert_eq!((report.threads_indexed, report.errors), (1, 0));
+        let (tid, _, _) = thread_meta(&conn, "ses_tools");
+        let edited: Vec<String> = conn
+            .prepare("SELECT path FROM file_edits WHERE thread_id = ?1")
+            .unwrap()
+            .query_map([tid], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            edited.iter().any(|p| p.ends_with("src/foo.rs")),
+            "expected foo.rs in file_edits, got {edited:?}"
+        );
+        let tool_texts: Vec<String> = conn
+            .prepare(
+                "SELECT text FROM messages WHERE thread_id = ?1 AND role = 'tool' ORDER BY seq",
+            )
+            .unwrap()
+            .query_map([tid], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            tool_texts,
+            vec!["applied edit", "error[E0425]: cannot find value"]
         );
     }
 

@@ -1134,12 +1134,18 @@ fn detect_installed(exe: &Path) -> RemovedIntegration {
                     .is_some()
             })
     };
+    let has_mcp_opencode = |p: &Path| {
+        read_json_lenient(p)
+            .and_then(|v| opencode_mcp_entry(&v).cloned())
+            .is_some()
+    };
     let agents = agent_targets()
         .unwrap_or_default()
         .into_iter()
         .filter(|a| match a.fmt {
             Fmt::Json => has_mcp_json(&a.config),
             Fmt::Toml => has_mcp_toml(&a.config),
+            Fmt::OpencodeJson => has_mcp_opencode(&a.config),
         })
         .map(|a| a.id.to_string())
         .collect();
@@ -1283,6 +1289,7 @@ pub fn restore_from_marker(current_exe: &Path) -> Result<bool> {
                 let result = match a.fmt {
                     Fmt::Json => register_mcp_json(&a.config, &exe),
                     Fmt::Toml => register_mcp_toml(&a.config, &exe),
+                    Fmt::OpencodeJson => register_mcp_opencode(&a.config, &exe),
                 };
                 attempt(a.label, result);
             }
@@ -1295,10 +1302,13 @@ pub fn restore_from_marker(current_exe: &Path) -> Result<bool> {
                 .into_iter()
                 .filter(|t| t.dir.is_dir() && removed.agent_hooks.iter().any(|id| id == t.id))
             {
-                attempt(
-                    t.label,
-                    install_hooks_into(&t.file, t.specs, &exe).map(|_| ()),
-                );
+                let res = match t.format {
+                    HookFormat::Json => install_hooks_into(&t.file, t.specs, &exe).map(|_| ()),
+                    HookFormat::OpencodePlugin => {
+                        write_atomic(&t.file, render_opencode_plugin(&exe).as_bytes())
+                    }
+                };
+                attempt(t.label, res);
             }
         }
         Err(e) => attempt("agent hooks", Err(e)),
@@ -1376,6 +1386,7 @@ pub fn refresh_installed(current_exe: &Path) -> Result<bool> {
                 let result = match agent.fmt {
                     Fmt::Json => refresh_mcp_json(&agent.config, &exe),
                     Fmt::Toml => refresh_mcp_toml(&agent.config, &exe),
+                    Fmt::OpencodeJson => refresh_mcp_opencode(&agent.config, &exe),
                 };
                 record(agent.label, result);
             }
@@ -1572,13 +1583,13 @@ struct HookSpec {
     layout: HookLayout,
 }
 
-/// The two shapes of a hooks file's `hooks.<event>` array.
+/// The shapes of a hooks file's event array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HookLayout {
-    /// Claude Code, Codex and Gemini CLI: groups, `{ "matcher"?, "hooks": [{ "type",
-    /// "command", "timeout" }] }`.
+    /// Claude Code, Codex and Gemini CLI: groups, `hooks.<event>: [{ "matcher"?, "hooks": [{ "type",
+    /// "command", "timeout" }] }]`.
     Grouped,
-    /// GitHub Copilot and Cursor: the entry is the hook, `{ "command", <timeout_key>, ... }`,
+    /// GitHub Copilot and Cursor: the entry is the hook, `hooks.<event>: [{ "command", <timeout_key>, ... }]`,
     /// in a file that must say `"version": 1`.
     Flat {
         timeout_key: &'static str,
@@ -1586,6 +1597,9 @@ enum HookLayout {
         /// command when omitted, Cursor's examples omit it).
         typed: bool,
     },
+    /// Antigravity CLI (`~/.gemini/config/hooks.json`): top-level named hook group,
+    /// `<group>.<event>: [{ "type": "command", "command", "timeout" }]`.
+    NamedFlat { group: &'static str },
 }
 
 impl HookSpec {
@@ -1601,7 +1615,7 @@ impl HookSpec {
     /// The key the agent reads the timeout from.
     fn timeout_key(&self) -> &'static str {
         match self.layout {
-            HookLayout::Grouped => "timeout",
+            HookLayout::Grouped | HookLayout::NamedFlat { .. } => "timeout",
             HookLayout::Flat { timeout_key, .. } => timeout_key,
         }
     }
@@ -1835,6 +1849,78 @@ const CURSOR_SESSION_END_HOOK: HookSpec = HookSpec {
 const COPILOT_HOOKS: [&HookSpec; 2] = [&COPILOT_SESSION_START_HOOK, &COPILOT_SESSION_END_HOOK];
 const CURSOR_HOOKS: [&HookSpec; 2] = [&CURSOR_SESSION_START_HOOK, &CURSOR_SESSION_END_HOOK];
 
+/// Antigravity CLI's top-level named hook group in `~/.gemini/config/hooks.json`.
+const ANTIGRAVITY_HOOK_GROUP: &str = "callimachus";
+const ANTIGRAVITY_LAYOUT: HookLayout = HookLayout::NamedFlat {
+    group: ANTIGRAVITY_HOOK_GROUP,
+};
+
+const ANTIGRAVITY_SESSION_START_HOOK: HookSpec = HookSpec {
+    event: "SessionStart",
+    subcommand: "hook --for antigravity",
+    matcher: None,
+    timeout_secs: 10,
+    millis: false,
+    name: None,
+    powershell: false,
+    layout: ANTIGRAVITY_LAYOUT,
+};
+
+const ANTIGRAVITY_STOP_HOOK: HookSpec = HookSpec {
+    event: "Stop",
+    subcommand: "session-end --for antigravity",
+    matcher: None,
+    timeout_secs: 5,
+    millis: false,
+    name: None,
+    powershell: false,
+    layout: ANTIGRAVITY_LAYOUT,
+};
+
+const ANTIGRAVITY_HOOKS: [&HookSpec; 2] = [&ANTIGRAVITY_SESSION_START_HOOK, &ANTIGRAVITY_STOP_HOOK];
+
+/// OpenCode plugin file name inside `~/.config/opencode/plugins/`.
+const OPENCODE_PLUGIN_FILE: &str = "callimachus.js";
+
+const OPENCODE_SESSION_START_HOOK: HookSpec = HookSpec {
+    event: "SessionStart",
+    subcommand: "hook --for opencode",
+    matcher: None,
+    timeout_secs: 10,
+    millis: false,
+    name: None,
+    powershell: false,
+    layout: HookLayout::Grouped,
+};
+
+const OPENCODE_ERROR_RECALL_HOOK: HookSpec = HookSpec {
+    event: "PostToolUse",
+    subcommand: "recall-error --for opencode",
+    matcher: None,
+    timeout_secs: 5,
+    millis: false,
+    name: None,
+    powershell: false,
+    layout: HookLayout::Grouped,
+};
+
+const OPENCODE_SESSION_END_HOOK: HookSpec = HookSpec {
+    event: "SessionEnd",
+    subcommand: "session-end --for opencode",
+    matcher: None,
+    timeout_secs: 5,
+    millis: false,
+    name: None,
+    powershell: false,
+    layout: HookLayout::Grouped,
+};
+
+const OPENCODE_HOOKS: [&HookSpec; 3] = [
+    &OPENCODE_SESSION_START_HOOK,
+    &OPENCODE_ERROR_RECALL_HOOK,
+    &OPENCODE_SESSION_END_HOOK,
+];
+
 const CODEX_HOOKS: [&HookSpec; 3] = [
     &CODEX_SESSION_START_HOOK,
     &CODEX_PRE_COMPACT_HOOK,
@@ -1911,7 +1997,7 @@ fn sh_double_quote(s: &str) -> String {
 
 /// The subcommands our hooks run, with the `--for` forms the other agents' hooks use. No
 /// entry is a suffix of another after a space, so a command matches exactly one.
-const HOOK_SUBCOMMANDS: [&str; 14] = [
+const HOOK_SUBCOMMANDS: [&str; 22] = [
     "hook",
     "snapshot-hook",
     "recall-now",
@@ -1926,6 +2012,14 @@ const HOOK_SUBCOMMANDS: [&str; 14] = [
     "session-end --for copilot",
     "hook --for cursor",
     "session-end --for cursor",
+    "hook --for opencode",
+    "snapshot-hook --for opencode",
+    "session-end --for opencode",
+    "recall-now --for opencode",
+    "recall-error --for opencode",
+    "hook --for antigravity",
+    "session-end --for antigravity",
+    "recall-now --for antigravity",
 ];
 
 /// The subcommand of a command shaped like ours. Every form we've written (`"<cal>" hook`, the
@@ -1973,10 +2067,15 @@ fn hook_target(cmd: &str, unescape: bool) -> Option<PathBuf> {
     last.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
-/// The command of the first Callimachus hook on `event`, if any: in a group's `hooks`, or
-/// a flat entry's own `command` ([`HookLayout::Flat`]).
-fn our_hook_command(obj: &Map<String, Value>, event: &str, exe: &Path) -> Option<String> {
-    obj.get("hooks")?
+/// The command of the first Callimachus hook on `event` inside container key `container`
+/// (`"hooks"` for Claude/Codex/Gemini/Copilot/Cursor, or `"callimachus"` for Antigravity).
+fn our_hook_command_in(
+    obj: &Map<String, Value>,
+    container: &str,
+    event: &str,
+    exe: &Path,
+) -> Option<String> {
+    obj.get(container)?
         .get(event)?
         .as_array()?
         .iter()
@@ -1993,32 +2092,67 @@ fn our_hook_command(obj: &Map<String, Value>, event: &str, exe: &Path) -> Option
         .map(str::to_string)
 }
 
+/// The command of the first Callimachus hook on `event`, if any: in a group's `hooks`, or
+/// a flat entry's own `command` ([`HookLayout::Flat`]).
+fn our_hook_command(obj: &Map<String, Value>, event: &str, exe: &Path) -> Option<String> {
+    our_hook_command_in(obj, "hooks", event, exe)
+}
+
+/// The command of the first Callimachus hook matching `spec` (handles `NamedFlat` as well as
+/// standard `hooks.<event>` layouts).
+fn our_spec_hook_command(obj: &Map<String, Value>, spec: &HookSpec, exe: &Path) -> Option<String> {
+    let container = match spec.layout {
+        HookLayout::NamedFlat { group } => group,
+        _ => "hooks",
+    };
+    our_hook_command_in(obj, container, spec.event, exe)
+}
+
 /// True if a settings document has a Callimachus hook on `event`.
 fn event_has_our_hook(v: &Value, event: &str, exe: &Path) -> bool {
     v.as_object()
         .is_some_and(|obj| our_hook_command(obj, event, exe).is_some())
 }
 
-/// `hooks.<event>` of a settings object, created if missing.
-fn event_array<'a>(obj: &'a mut Map<String, Value>, event: &str) -> Result<&'a mut Vec<Value>> {
-    obj.entry("hooks")
+/// `<container>.<event>` of a settings object, created if missing.
+fn container_event_array<'a>(
+    obj: &'a mut Map<String, Value>,
+    container: &str,
+    event: &str,
+) -> Result<&'a mut Vec<Value>> {
+    obj.entry(container)
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
-        .ok_or_else(|| anyhow!("hooks is not an object"))?
+        .ok_or_else(|| anyhow!("{container} is not an object"))?
         .entry(event)
         .or_insert_with(|| Value::Array(Vec::new()))
         .as_array_mut()
-        .ok_or_else(|| anyhow!("hooks.{event} is not an array"))
+        .ok_or_else(|| anyhow!("{container}.{event} is not an array"))
 }
 
-/// Merge one Callimachus hook into `hooks.<event>`, dropping any prior Callimachus hook there
-/// first (idempotent) and keeping the user's own.
+/// `hooks.<event>` of a settings object, created if missing.
+fn event_array<'a>(obj: &'a mut Map<String, Value>, event: &str) -> Result<&'a mut Vec<Value>> {
+    container_event_array(obj, "hooks", event)
+}
+
+/// Merge one Callimachus hook into `hooks.<event>` (or `<group>.<event>` for Antigravity),
+/// dropping any prior Callimachus hook there first (idempotent) and keeping the user's own.
 fn upsert_hook(
     obj: &mut Map<String, Value>,
     spec: &HookSpec,
     command: &str,
     exe: &Path,
 ) -> Result<()> {
+    if let HookLayout::NamedFlat { group } = spec.layout {
+        let arr = container_event_array(obj, group, spec.event)?;
+        remove_our_hooks(arr, exe);
+        let mut hook = Map::new();
+        hook.insert("type".into(), json!("command"));
+        hook.insert("command".into(), json!(command));
+        hook.insert("timeout".into(), json!(spec.timeout_value()));
+        arr.push(Value::Object(hook));
+        return Ok(());
+    }
     if let HookLayout::Flat { timeout_key, typed } = spec.layout {
         // Both agents reject a hooks file without it.
         obj.entry("version").or_insert(json!(1));
@@ -2081,10 +2215,15 @@ fn remove_our_hooks(arr: &mut Vec<Value>, exe: &Path) -> usize {
     removed
 }
 
-/// Strip our hooks from `hooks.<event>`. If that empties the event (or the whole `hooks`
-/// object), the now-empty key goes too, so uninstall leaves no `"SubagentStop": []` behind.
-fn strip_our_hooks(obj: &mut Map<String, Value>, event: &str, exe: &Path) -> bool {
-    let Some(hooks) = obj.get_mut("hooks").and_then(Value::as_object_mut) else {
+/// Strip our hooks from `<container>.<event>`. If that empties the event (or the whole
+/// container object), the now-empty key goes too.
+fn strip_our_hooks_in(
+    obj: &mut Map<String, Value>,
+    container: &str,
+    event: &str,
+    exe: &Path,
+) -> bool {
+    let Some(hooks) = obj.get_mut(container).and_then(Value::as_object_mut) else {
         return false;
     };
     let Some(arr) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
@@ -2100,10 +2239,20 @@ fn strip_our_hooks(obj: &mut Map<String, Value>, event: &str, exe: &Path) -> boo
     if event_now_empty {
         hooks.retain(|k, _| k != event);
     }
-    if hooks.is_empty() {
-        obj.retain(|k, _| k != "hooks");
+    // For named groups like Antigravity's `callimachus`, also drop the group if only `enabled`
+    // or nothing remains.
+    let only_empty =
+        hooks.is_empty() || (container != "hooks" && hooks.keys().all(|k| k == "enabled"));
+    if only_empty {
+        obj.retain(|k, _| k != container);
     }
     true
+}
+
+/// Strip our hooks from `hooks.<event>`. If that empties the event (or the whole `hooks`
+/// object), the now-empty key goes too, so uninstall leaves no `"SubagentStop": []` behind.
+fn strip_our_hooks(obj: &mut Map<String, Value>, event: &str, exe: &Path) -> bool {
+    strip_our_hooks_in(obj, "hooks", event, exe)
 }
 
 /// The base hooks in their current shape, plus the opt-in hooks (proactive recall, the
@@ -2233,10 +2382,14 @@ fn refresh_hooks_in(obj: &mut Map<String, Value>, exe: &Path) -> Result<()> {
 /// same `hooks.<event>[].hooks[]` shape), and [`refresh_flat_entry`] over the flat entries
 /// of Copilot's and Cursor's files.
 fn refresh_specs_in(obj: &mut Map<String, Value>, specs: &[&HookSpec], exe: &Path) {
-    let Some(events) = obj.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return;
-    };
     for spec in specs {
+        let container = match spec.layout {
+            HookLayout::NamedFlat { group } => group,
+            _ => "hooks",
+        };
+        let Some(events) = obj.get_mut(container).and_then(Value::as_object_mut) else {
+            continue;
+        };
         let Some(groups) = events.get_mut(spec.event).and_then(Value::as_array_mut) else {
             continue;
         };
@@ -2766,6 +2919,110 @@ fn refresh_mcp_json(cfg: &Path, exe: &Path) -> Result<bool> {
         }
         Ok(())
     })
+}
+
+/// Register Callimachus in OpenCode's `opencode.json` (`mcp.servers.callimachus`, or legacy
+/// top-level `mcp.callimachus` when `mcp.servers` is absent and `mcp.callimachus` exists).
+fn register_mcp_opencode(cfg: &Path, exe: &Path) -> Result<()> {
+    update_json_file(cfg, true, |obj| {
+        let mcp = obj
+            .entry("mcp")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("mcp in {} is not an object", cfg.display()))?;
+        let target = if !mcp.contains_key("servers") && mcp.contains_key(MCP_NAME) {
+            mcp
+        } else {
+            mcp.entry("servers")
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| anyhow!("mcp.servers in {} is not an object", cfg.display()))?
+        };
+        target.insert(
+            MCP_NAME.to_string(),
+            json!({
+                "type": "local",
+                "command": [exe.to_string_lossy(), "--mcp"],
+            }),
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Remove Callimachus from OpenCode's `opencode.json` (`mcp.servers.callimachus` and/or
+/// `mcp.callimachus`).
+fn remove_mcp_opencode(cfg: &Path) -> Result<()> {
+    update_json_file(cfg, false, |obj| {
+        if let Some(mcp) = obj.get_mut("mcp").and_then(Value::as_object_mut) {
+            mcp.retain(|k, _| k != MCP_NAME);
+            if let Some(servers) = mcp.get_mut("servers").and_then(Value::as_object_mut) {
+                servers.retain(|k, _| k != MCP_NAME);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Read the `callimachus` MCP entry from OpenCode's `opencode.json`.
+fn opencode_mcp_entry(v: &Value) -> Option<&Value> {
+    let mcp = v.get("mcp")?;
+    mcp.get("servers")
+        .and_then(|s| s.get(MCP_NAME))
+        .or_else(|| mcp.get(MCP_NAME))
+}
+
+/// True if OpenCode's `opencode.json` registers our MCP server pointing at `exe`.
+fn mcp_registered_opencode(cfg: &Path, exe: &Path) -> bool {
+    read_json_lenient(cfg)
+        .and_then(|v| {
+            let cmd = opencode_mcp_entry(&v)?.get("command")?.as_array()?;
+            cmd.first()?.as_str().map(|c| c == exe.to_string_lossy())
+        })
+        .unwrap_or(false)
+}
+
+/// Re-point a dead OpenCode MCP entry at `exe`. Never creates the entry.
+fn refresh_mcp_opencode(cfg: &Path, exe: &Path) -> Result<bool> {
+    update_json_file(cfg, false, |obj| {
+        let Some(mcp) = obj.get_mut("mcp").and_then(Value::as_object_mut) else {
+            return Ok(());
+        };
+        let entry = if mcp.get("servers").and_then(|s| s.get(MCP_NAME)).is_some() {
+            mcp.get_mut("servers")
+                .and_then(|s| s.get_mut(MCP_NAME))
+                .and_then(Value::as_object_mut)
+        } else {
+            mcp.get_mut(MCP_NAME).and_then(Value::as_object_mut)
+        };
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        let parts: Vec<Option<&str>> = entry
+            .get("command")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(Value::as_str).collect())
+            .unwrap_or_default();
+        let cmd = parts.first().copied().flatten();
+        let args = parts.iter().skip(1).copied();
+        if dead_registration(cmd, args).is_some() {
+            entry.insert("command".into(), json!([exe.to_string_lossy(), "--mcp"]));
+        }
+        Ok(())
+    })
+}
+
+/// `mcp.servers.callimachus` (or `mcp.callimachus`) of OpenCode's `opencode.json`.
+fn found_mcp_opencode(v: &Value) -> Option<FoundMcp> {
+    let parts: Vec<&str> = opencode_mcp_entry(v)?
+        .get("command")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let (&command, args) = parts.split_first()?;
+    Some(found_mcp(command, args))
 }
 
 /// Merge `[mcp_servers.callimachus]` into Codex's `config.toml` with format-preserving TOML
@@ -3323,6 +3580,7 @@ pub struct AgentIntegration {
 enum Fmt {
     Json,
     Toml,
+    OpencodeJson,
 }
 
 struct AgentTarget {
@@ -3334,13 +3592,32 @@ struct AgentTarget {
     fmt: Fmt,
 }
 
-/// The agents we can register the MCP server for, beyond Claude Code. Cursor and Gemini use the
-/// JSON `mcpServers` schema; Codex uses a TOML `[mcp_servers]` table under `$CODEX_HOME`.
+/// OpenCode config dir: `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`.
+fn opencode_config_dir() -> Result<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            return Ok(p.join("opencode"));
+        }
+    }
+    Ok(home()?.join(".config").join("opencode"))
+}
+
+/// Antigravity global customization dir (`~/.gemini/config`).
+fn antigravity_config_dir() -> Result<PathBuf> {
+    Ok(home()?.join(".gemini").join("config"))
+}
+
+/// The agents we can register the MCP server for, beyond Claude Code. Cursor, Gemini and
+/// Antigravity use the JSON `mcpServers` schema; OpenCode uses `mcp.servers` with a `local`
+/// command array; Codex uses a TOML `[mcp_servers]` table under `$CODEX_HOME`.
 fn agent_targets() -> Result<Vec<AgentTarget>> {
     let home = home()?;
     let codex = codex_home()?;
     let cursor = home.join(".cursor");
     let gemini = home.join(".gemini");
+    let opencode = opencode_config_dir()?;
+    let antigravity = antigravity_config_dir()?;
     Ok(vec![
         AgentTarget {
             id: "codex",
@@ -3363,6 +3640,20 @@ fn agent_targets() -> Result<Vec<AgentTarget>> {
             dir: gemini,
             fmt: Fmt::Json,
         },
+        AgentTarget {
+            id: "opencode",
+            label: "OpenCode",
+            config: opencode.join("opencode.json"),
+            dir: opencode,
+            fmt: Fmt::OpencodeJson,
+        },
+        AgentTarget {
+            id: "antigravity",
+            label: "Antigravity",
+            config: antigravity.join("mcp_config.json"),
+            dir: antigravity,
+            fmt: Fmt::Json,
+        },
     ])
 }
 
@@ -3379,6 +3670,7 @@ pub fn agent_status(app_exe: &Path) -> Vec<AgentIntegration> {
             let registered = match a.fmt {
                 Fmt::Json => mcp_registered_json(&a.config, &exe),
                 Fmt::Toml => mcp_registered_toml(&a.config, &exe),
+                Fmt::OpencodeJson => mcp_registered_opencode(&a.config, &exe),
             };
             AgentIntegration {
                 plugin_managed: codex_plugin && a.id == "codex",
@@ -3413,6 +3705,7 @@ pub fn install_agents(app_exe: &Path) -> Result<Vec<AgentIntegration>> {
         let result = match a.fmt {
             Fmt::Json => register_mcp_json(&a.config, &exe),
             Fmt::Toml => register_mcp_toml(&a.config, &exe),
+            Fmt::OpencodeJson => register_mcp_opencode(&a.config, &exe),
         };
         if let Err(e) = result {
             errors.push(format!("{}: {e:#}", a.label));
@@ -3430,6 +3723,7 @@ pub fn uninstall_agents() -> Result<()> {
         let result = match a.fmt {
             Fmt::Json => remove_mcp_json(&a.config),
             Fmt::Toml => remove_mcp_toml(&a.config),
+            Fmt::OpencodeJson => remove_mcp_opencode(&a.config),
         };
         if let Err(e) = result {
             errors.push(format!("{}: {e:#}", a.label));
@@ -3450,7 +3744,7 @@ pub fn uninstall_agents() -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentHooksStatus {
-    /// `codex`, `gemini`, `copilot` or `cursor`.
+    /// `codex`, `gemini`, `copilot`, `cursor`, `opencode` or `antigravity`.
     pub agent: String,
     /// The agent's config dir exists (the user runs it here). Copilot has no MCP entry, so
     /// Settings can't take this from the MCP rows the way it can for the others.
@@ -3468,31 +3762,30 @@ pub struct AgentHooksStatus {
     pub needs_approval: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookFormat {
+    Json,
+    /// OpenCode v2 ESM plugin file (`~/.config/opencode/plugins/callimachus.js`).
+    OpencodePlugin,
+}
+
 /// An agent whose hooks Callimachus can install, and where.
 struct HookTarget {
     id: &'static str,
     label: &'static str,
     /// The agent's config dir (presence marker, as in [`agent_targets`]).
     dir: PathBuf,
-    /// The JSON file holding `hooks`: Codex's `hooks.json`, Gemini CLI's `settings.json`,
-    /// Copilot's `hooks/callimachus.json`, Cursor's `hooks.json`.
+    /// The file holding hooks: Codex's `hooks.json`, Gemini CLI's `settings.json`, Copilot's
+    /// `hooks/callimachus.json`, Cursor's `hooks.json`, OpenCode's `plugins/callimachus.js`,
+    /// or Antigravity's `hooks.json`.
     file: PathBuf,
     specs: &'static [&'static HookSpec],
-    /// The file holds only our hooks (Copilot loads every `*.json` in its hooks dir, so ours
-    /// gets its own), and Remove deletes it once they are gone.
+    /// The file holds only our hooks (Copilot's `callimachus.json`, OpenCode's `callimachus.js`),
+    /// and Remove deletes it once they are gone.
     owned: bool,
+    format: HookFormat,
 }
 
-/// Codex and Gemini CLI, at the config dirs [`agent_targets`] resolves (so a Settings
-/// override of Codex's home is honored). Codex reads `<CODEX_HOME>/hooks.json` as well as
-/// `[hooks]` tables in `config.toml`; the JSON file keeps our edit out of the user's TOML.
-/// (Codex warns at startup when one layer defines hooks in both, so a config.toml that
-/// already defines hooks blocks the install, see [`CODEX_HOOKS_IN_TOML`].)
-///
-/// Cursor reads `~/.cursor/hooks.json` (user hooks; project and enterprise files sit beside
-/// it). GitHub Copilot loads every `*.json` in `~/.copilot/hooks/` (`$COPILOT_HOME/hooks/`
-/// when set), for Copilot CLI and for VS Code's Copilot sessions alike, so ours is a file of
-/// its own there (docs.github.com hooks reference, "Hooks locations", checked 2026-11-08).
 fn hook_targets() -> Result<Vec<HookTarget>> {
     let mut targets: Vec<HookTarget> = agent_targets()?
         .into_iter()
@@ -3504,6 +3797,7 @@ fn hook_targets() -> Result<Vec<HookTarget>> {
                 dir: a.dir,
                 specs: &CODEX_HOOKS,
                 owned: false,
+                format: HookFormat::Json,
             }),
             "gemini" => Some(HookTarget {
                 id: a.id,
@@ -3512,6 +3806,7 @@ fn hook_targets() -> Result<Vec<HookTarget>> {
                 dir: a.dir,
                 specs: &GEMINI_HOOKS,
                 owned: false,
+                format: HookFormat::Json,
             }),
             "cursor" => Some(HookTarget {
                 id: a.id,
@@ -3520,6 +3815,25 @@ fn hook_targets() -> Result<Vec<HookTarget>> {
                 dir: a.dir,
                 specs: &CURSOR_HOOKS,
                 owned: false,
+                format: HookFormat::Json,
+            }),
+            "opencode" => Some(HookTarget {
+                id: a.id,
+                label: a.label,
+                file: a.dir.join("plugins").join(OPENCODE_PLUGIN_FILE),
+                dir: a.dir,
+                specs: &OPENCODE_HOOKS,
+                owned: true,
+                format: HookFormat::OpencodePlugin,
+            }),
+            "antigravity" => Some(HookTarget {
+                id: a.id,
+                label: a.label,
+                file: a.dir.join("hooks.json"),
+                dir: a.dir,
+                specs: &ANTIGRAVITY_HOOKS,
+                owned: false,
+                format: HookFormat::Json,
             }),
             _ => None,
         })
@@ -3533,6 +3847,7 @@ fn hook_targets() -> Result<Vec<HookTarget>> {
         dir: copilot,
         specs: &COPILOT_HOOKS,
         owned: true,
+        format: HookFormat::Json,
     });
     Ok(targets)
 }
@@ -3546,10 +3861,13 @@ fn find_hook_target(agent: &str) -> Result<HookTarget> {
         .find(|t| t.id == agent)
         .ok_or_else(|| {
             anyhow!(
-                "memory hooks are available for codex, gemini, copilot and cursor, not '{agent}'"
+                "memory hooks are available for codex, gemini, copilot, cursor, opencode and antigravity, not '{agent}'"
             )
         })
 }
+
+const ANTIGRAVITY_HOOK_DISABLED: &str =
+    "the Callimachus hook is disabled in hooks.json (callimachus.enabled is false)";
 
 /// Shown when the agent's own config turns its hook system off.
 const CODEX_HOOKS_OFF: &str = "hooks are disabled in config.toml";
@@ -3604,6 +3922,14 @@ fn hooks_blocked(t: &HookTarget) -> Option<String> {
             (v.get("disableAllHooks").and_then(Value::as_bool) == Some(true))
                 .then(|| COPILOT_HOOKS_OFF.to_string())
         }
+        "antigravity" => {
+            let v = read_json_lenient(&t.file)?;
+            (v.get(ANTIGRAVITY_HOOK_GROUP)
+                .and_then(|g| g.get("enabled"))
+                .and_then(Value::as_bool)
+                == Some(false))
+            .then(|| ANTIGRAVITY_HOOK_DISABLED.to_string())
+        }
         _ => None,
     }
 }
@@ -3641,19 +3967,177 @@ fn gemini_hooks_disabled(v: &Value) -> bool {
         == Some(false)
 }
 
+/// Marker line embedded in Callimachus's managed OpenCode plugin so status, refresh and
+/// `cal doctor` can find and update the binary path without running Node.
+const OPENCODE_PLUGIN_MARKER: &str = "// callimachus-opencode-plugin v1";
+
+/// Render the self-contained OpenCode v2 plugin (`~/.config/opencode/plugins/callimachus.js`).
+fn render_opencode_plugin(exe: &Path) -> String {
+    let exe_json = serde_json::to_string(&exe.to_string_lossy().as_ref())
+        .unwrap_or_else(|_| "\"callimachus\"".to_string());
+    format!(
+        r#"{OPENCODE_PLUGIN_MARKER}
+import {{ execFileSync }} from "node:child_process";
+
+const CALLIMACHUS_EXE = {exe_json};
+
+function runCal(args, payload, timeout = 8000) {{
+  try {{
+    return execFileSync(CALLIMACHUS_EXE, args, {{
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      timeout,
+      stdio: ["pipe", "pipe", "ignore"],
+    }}).trim();
+  }} catch {{
+    return "";
+  }}
+}}
+
+export default {{
+  name: "callimachus",
+  async setup(ctx) {{
+    const injected = new Set();
+    const pending = new Map();
+    const dirs = new Map();
+
+    async function sessionInfo(sessionID, signal) {{
+      if (!sessionID) return null;
+      if (dirs.has(sessionID)) return dirs.get(sessionID);
+      try {{
+        const s = await ctx.session?.get?.({{ sessionID }}, {{ signal }});
+        const info = {{ cwd: s?.directory || process.cwd(), isChild: Boolean(s?.parentID || s?.parent_id) }};
+        dirs.set(sessionID, info);
+        return info;
+      }} catch {{
+        return {{ cwd: process.cwd(), isChild: false }};
+      }}
+    }}
+
+    if (ctx.session?.hook) {{
+      await ctx.session.hook("prompt", async (event) => {{
+        const sid = event?.sessionID;
+        if (!sid || injected.has(sid) || process.env.CALLIMACHUS_SKIP_HOOK === "1") return;
+        const info = await sessionInfo(sid);
+        if (!info || info.isChild) return;
+        injected.add(sid);
+        const out = runCal(["hook", "--for", "opencode"], {{ cwd: info.cwd, sessionID: sid }});
+        if (out) pending.set(sid, out);
+      }});
+
+      await ctx.session.hook("context", (event) => {{
+        const sid = event?.sessionID;
+        if (!sid) return;
+        const text = pending.get(sid);
+        if (!text) return;
+        pending.delete(sid);
+        event.system?.push({{ type: "text", text }});
+      }});
+    }}
+
+    if (ctx.tool?.hook) {{
+      await ctx.tool.hook("execute.after", async (event) => {{
+        const sid = event?.sessionID;
+        if (!sid || event?.status !== "error") return;
+        const info = await sessionInfo(sid);
+        const err = typeof event.error === "string" ? event.error : event.error?.message || "";
+        if (!err) return;
+        const out = runCal(
+          ["recall-error", "--for", "opencode"],
+          {{ cwd: info?.cwd || process.cwd(), sessionID: sid, error: err }},
+          4000,
+        );
+        if (out) {{
+          const prev = pending.get(sid);
+          pending.set(sid, prev ? `${{prev}}\n\n${{out}}` : out);
+        }}
+      }});
+    }}
+
+    if (ctx.event?.subscribe) {{
+      (async () => {{
+        try {{
+          for await (const event of ctx.event.subscribe({{
+            types: ["session.idle", "session.deleted"],
+          }})) {{
+            const sid = event?.data?.sessionID;
+            if (!sid) continue;
+            const info = dirs.get(sid);
+            runCal(
+              ["session-end", "--for", "opencode"],
+              {{ cwd: info?.cwd || process.cwd(), sessionID: sid }},
+              3000,
+            );
+            if (event.type === "session.deleted") {{
+              injected.delete(sid);
+              pending.delete(sid);
+              dirs.delete(sid);
+            }}
+          }}
+        }} catch {{}}
+      }})();
+    }}
+  }},
+}};
+"#
+    )
+}
+
+/// Extract `CALLIMACHUS_EXE` from our managed OpenCode plugin file, if present.
+fn opencode_plugin_exe(path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if !text.starts_with(OPENCODE_PLUGIN_MARKER) {
+        return None;
+    }
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("const CALLIMACHUS_EXE = "))?;
+    let rhs = line.split_once('=')?.1.trim().trim_end_matches(';');
+    let exe: String = serde_json::from_str(rhs).ok()?;
+    (!exe.is_empty()).then(|| PathBuf::from(exe))
+}
+
+fn found_opencode_plugin_hooks(path: &Path) -> Vec<FoundHook> {
+    let Some(exe) = opencode_plugin_exe(path) else {
+        return Vec::new();
+    };
+    let exists = exe.exists();
+    let exe_str = exe.display().to_string();
+    OPENCODE_HOOKS
+        .iter()
+        .map(|spec| FoundHook {
+            event: spec.event.to_string(),
+            subcommand: spec.subcommand.to_string(),
+            exe: exe_str.clone(),
+            exe_exists: exists,
+        })
+        .collect()
+}
+
 /// Whether `t`'s file holds our SessionStart hook for it (whether or not the agent runs it).
 fn agent_hooks_present(t: &HookTarget, exe: &Path) -> bool {
+    if t.format == HookFormat::OpencodePlugin {
+        return opencode_plugin_exe(&t.file).is_some();
+    }
     read_json_lenient(&t.file)
-        .and_then(|v| our_hook_command(v.as_object()?, t.specs[0].event, exe))
+        .and_then(|v| our_spec_hook_command(v.as_object()?, t.specs[0], exe))
         .is_some_and(|cmd| our_hook_subcommand(&cmd) == Some(t.specs[0].subcommand))
 }
 
-/// [`agent_hooks_present`], and the agent runs it: a Gemini hook disabled by name is off.
+/// [`agent_hooks_present`], and the agent runs it: a Gemini or Antigravity hook disabled
+/// in config is off.
 fn agent_hooks_installed(t: &HookTarget, exe: &Path) -> bool {
     agent_hooks_present(t, exe)
         && !(t.id == "gemini"
             && read_json_lenient(&t.file)
                 .is_some_and(|v| gemini_hook_disabled_by_name(&v, t.specs[0])))
+        && !(t.id == "antigravity"
+            && read_json_lenient(&t.file).is_some_and(|v| {
+                v.get(ANTIGRAVITY_HOOK_GROUP)
+                    .and_then(|g| g.get("enabled"))
+                    .and_then(Value::as_bool)
+                    == Some(false)
+            }))
 }
 
 /// A JSON config for a status read: comments stripped first (Gemini CLI allows them in its
@@ -3713,10 +4197,16 @@ fn install_hooks_into(file: &Path, specs: &[&HookSpec], exe: &Path) -> Result<bo
 /// file keeps an empty `hooks` beside its `version`, the minimal valid file for Copilot and
 /// Cursor.
 fn remove_hooks_from(file: &Path, specs: &[&HookSpec], exe: &Path) -> Result<bool> {
-    let flat = specs.iter().any(|s| s.layout != HookLayout::Grouped);
+    let flat = specs
+        .iter()
+        .any(|s| matches!(s.layout, HookLayout::Flat { .. }));
     update_json_file(file, false, |obj| {
         for spec in specs {
-            strip_our_hooks(obj, spec.event, exe);
+            let container = match spec.layout {
+                HookLayout::NamedFlat { group } => group,
+                _ => "hooks",
+            };
+            strip_our_hooks_in(obj, container, spec.event, exe);
         }
         if flat && obj.contains_key("version") && !obj.contains_key("hooks") {
             obj.insert("hooks".into(), json!({}));
@@ -3728,6 +4218,13 @@ fn remove_hooks_from(file: &Path, specs: &[&HookSpec], exe: &Path) -> Result<boo
 /// [`remove_hooks_from`] for `t`, deleting a file of ours ([`HookTarget::owned`]) once
 /// nothing but the empty skeleton is left in it.
 fn remove_target_hooks(t: &HookTarget, exe: &Path) -> Result<bool> {
+    if t.format == HookFormat::OpencodePlugin {
+        if opencode_plugin_exe(&t.file).is_some() {
+            remove_if_exists(&t.file)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
     let changed = remove_hooks_from(&t.file, t.specs, exe)?;
     if t.owned
         && read_json_lenient(&t.file).is_some_and(|v| {
@@ -3745,10 +4242,9 @@ fn remove_target_hooks(t: &HookTarget, exe: &Path) -> Result<bool> {
     Ok(changed)
 }
 
-/// Install the memory hooks for `agent` (`codex`, `gemini`, `copilot` or `cursor`):
-/// SessionStart injects each repo's memory (`cal hook --for <agent>`), SessionEnd queues the
-/// session for auto-distill, and for Codex PreCompact snapshots the session. Merges into the agent's file with the
-/// same atomic writer as the Claude Code hooks, keeping the user's own hooks; idempotent.
+/// Install the memory hooks for `agent` (`codex`, `gemini`, `copilot`, `cursor`, `opencode`
+/// or `antigravity`). Merges into the agent's file (or writes the managed OpenCode plugin)
+/// with atomic writes, keeping the user's own hooks; idempotent.
 /// Refuses while blocked or while the app runs from a temporary location.
 pub fn install_agent_hooks(app_exe: &Path, agent: &str) -> Result<AgentHooksStatus> {
     let t = find_hook_target(agent)?;
@@ -3756,7 +4252,15 @@ pub fn install_agent_hooks(app_exe: &Path, agent: &str) -> Result<AgentHooksStat
         bail!("Can't add {} memory hooks: {reason}", t.label);
     }
     let exe = stable_app_exe(app_exe)?;
-    install_hooks_into(&t.file, t.specs, &exe)?;
+    match t.format {
+        HookFormat::Json => {
+            install_hooks_into(&t.file, t.specs, &exe)?;
+        }
+        HookFormat::OpencodePlugin => {
+            let content = render_opencode_plugin(&exe);
+            write_atomic(&t.file, content.as_bytes())?;
+        }
+    }
     clear_repointed(&t)?;
     Ok(agent_hooks_row(&t, &exe))
 }
@@ -3788,6 +4292,18 @@ fn refresh_agent_hooks(exe: &Path) -> Result<bool> {
     let mut changed = false;
     let mut errors = Vec::new();
     for t in hook_targets()? {
+        if t.format == HookFormat::OpencodePlugin {
+            if let Some(old) = opencode_plugin_exe(&t.file) {
+                if old != exe && (!old.is_file() || is_cal_name(&old)) {
+                    let content = render_opencode_plugin(exe);
+                    match write_atomic(&t.file, content.as_bytes()) {
+                        Ok(()) => changed = true,
+                        Err(e) => errors.push(format!("{}: {e:#}", t.label)),
+                    }
+                }
+            }
+            continue;
+        }
         match update_json_file(&t.file, false, |obj| {
             refresh_specs_in(obj, t.specs, exe);
             Ok(())
@@ -3871,7 +4387,7 @@ pub struct FoundMcp {
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSetup {
-    /// `claude`, `codex`, `gemini`, `copilot` or `cursor`.
+    /// `claude`, `codex`, `gemini`, `copilot`, `cursor`, `opencode` or `antigravity`.
     pub agent: String,
     /// The agent's config dir exists.
     pub present: bool,
@@ -3910,18 +4426,25 @@ pub fn installed_setup() -> Vec<AgentSetup> {
                     .ok()
                     .and_then(|s| s.parse::<toml_edit::DocumentMut>().ok())
                     .and_then(|doc| found_mcp_toml(&doc)),
+                Fmt::OpencodeJson => {
+                    read_json_lenient(&a.config).and_then(|v| found_mcp_opencode(&v))
+                }
             };
             (a.id, found)
         })
         .collect();
     for t in hook_targets().unwrap_or_default() {
-        out.push(AgentSetup {
-            agent: t.id.into(),
-            present: t.dir.is_dir(),
-            hooks: read_json_lenient(&t.file)
+        let hooks = match t.format {
+            HookFormat::Json => read_json_lenient(&t.file)
                 .as_ref()
                 .map(found_hooks)
                 .unwrap_or_default(),
+            HookFormat::OpencodePlugin => found_opencode_plugin_hooks(&t.file),
+        };
+        out.push(AgentSetup {
+            agent: t.id.into(),
+            present: t.dir.is_dir(),
+            hooks,
             mcp: mcp_by_agent
                 .iter()
                 .find(|(id, _)| *id == t.id)
@@ -3932,39 +4455,44 @@ pub fn installed_setup() -> Vec<AgentSetup> {
     out
 }
 
-/// The Callimachus hooks in a hooks document (grouped or flat), in file order: a command of
-/// our shape whose binary is a `cal` or names Callimachus, as [`is_our_hook`] reads them
-/// without a reference binary.
+/// The Callimachus hooks in a hooks document (grouped, flat, or Antigravity named-group),
+/// in file order: a command of our shape whose binary is a `cal` or names Callimachus, as
+/// [`is_our_hook`] reads them without a reference binary.
 fn found_hooks(v: &Value) -> Vec<FoundHook> {
-    let Some(events) = v.get("hooks").and_then(Value::as_object) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for (event, entries) in events {
-        let commands = entries.as_array().into_iter().flatten().flat_map(|g| {
-            std::iter::once(g).chain(
-                g.get("hooks")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten(),
-            )
-        });
-        for cmd in commands.filter_map(|h| h.get("command").and_then(Value::as_str)) {
-            let Some(sub) = our_hook_subcommand(cmd) else {
-                continue;
-            };
-            let Some(exe) = hook_target(cmd, !cfg!(windows))
-                .filter(|t| is_cal_name(t) || mentions_callimachus(t))
-            else {
-                continue;
-            };
-            out.push(FoundHook {
-                event: event.clone(),
-                subcommand: sub.to_string(),
-                exe_exists: exe.exists(),
-                exe: exe.display().to_string(),
+    let collect_events = |events: &Map<String, Value>, out: &mut Vec<FoundHook>| {
+        for (event, entries) in events {
+            let commands = entries.as_array().into_iter().flatten().flat_map(|g| {
+                std::iter::once(g).chain(
+                    g.get("hooks")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten(),
+                )
             });
+            for cmd in commands.filter_map(|h| h.get("command").and_then(Value::as_str)) {
+                let Some(sub) = our_hook_subcommand(cmd) else {
+                    continue;
+                };
+                let Some(exe) = hook_target(cmd, !cfg!(windows))
+                    .filter(|t| is_cal_name(t) || mentions_callimachus(t))
+                else {
+                    continue;
+                };
+                out.push(FoundHook {
+                    event: event.clone(),
+                    subcommand: sub.to_string(),
+                    exe_exists: exe.exists(),
+                    exe: exe.display().to_string(),
+                });
+            }
         }
+    };
+    if let Some(events) = v.get("hooks").and_then(Value::as_object) {
+        collect_events(events, &mut out);
+    }
+    if let Some(events) = v.get(ANTIGRAVITY_HOOK_GROUP).and_then(Value::as_object) {
+        collect_events(events, &mut out);
     }
     out
 }
@@ -5961,23 +6489,53 @@ mod tests {
     // ---- Codex and Gemini CLI memory hooks ----
 
     fn target_in(dir: &Path, id: &'static str) -> HookTarget {
-        let (file, specs, label): (PathBuf, &'static [&'static HookSpec], _) = match id {
-            "codex" => (dir.join("hooks.json"), &CODEX_HOOKS, "Codex"),
-            "cursor" => (dir.join("hooks.json"), &CURSOR_HOOKS, "Cursor"),
-            "copilot" => (
-                dir.join("hooks").join(COPILOT_HOOKS_FILE),
-                &COPILOT_HOOKS,
-                "GitHub Copilot",
-            ),
-            _ => (dir.join("settings.json"), &GEMINI_HOOKS, "Gemini CLI"),
-        };
+        let (file, specs, label, format): (PathBuf, &'static [&'static HookSpec], _, HookFormat) =
+            match id {
+                "codex" => (
+                    dir.join("hooks.json"),
+                    &CODEX_HOOKS,
+                    "Codex",
+                    HookFormat::Json,
+                ),
+                "cursor" => (
+                    dir.join("hooks.json"),
+                    &CURSOR_HOOKS,
+                    "Cursor",
+                    HookFormat::Json,
+                ),
+                "copilot" => (
+                    dir.join("hooks").join(COPILOT_HOOKS_FILE),
+                    &COPILOT_HOOKS,
+                    "GitHub Copilot",
+                    HookFormat::Json,
+                ),
+                "opencode" => (
+                    dir.join("plugins").join(OPENCODE_PLUGIN_FILE),
+                    &OPENCODE_HOOKS,
+                    "OpenCode",
+                    HookFormat::OpencodePlugin,
+                ),
+                "antigravity" => (
+                    dir.join("hooks.json"),
+                    &ANTIGRAVITY_HOOKS,
+                    "Antigravity",
+                    HookFormat::Json,
+                ),
+                _ => (
+                    dir.join("settings.json"),
+                    &GEMINI_HOOKS,
+                    "Gemini CLI",
+                    HookFormat::Json,
+                ),
+            };
         HookTarget {
             id,
             label,
             dir: dir.to_path_buf(),
             file,
             specs,
-            owned: id == "copilot",
+            owned: matches!(id, "copilot" | "opencode"),
+            format,
         }
     }
 
@@ -6494,5 +7052,74 @@ mod tests {
         remove_untouched_skill(&tmp.path().join("missing.md")).unwrap();
         assert!(!ours.exists());
         assert!(theirs.exists());
+    }
+
+    #[test]
+    fn opencode_mcp_and_plugin_round_trip() {
+        let tmp = TempDir::new("opencode-int");
+        let cfg = tmp.path().join("opencode.json");
+        let exe = Path::new("/Applications/Callimachus.app/Contents/MacOS/callimachus");
+        std::fs::write(
+            &cfg,
+            r#"{"model":"x","mcp":{"servers":{"other":{"type":"local"}}}}"#,
+        )
+        .unwrap();
+        register_mcp_opencode(&cfg, exe).unwrap();
+        assert!(mcp_registered_opencode(&cfg, exe));
+        let v = read_json_lenient(&cfg).unwrap();
+        assert!(v["mcp"]["servers"]["other"].is_object());
+        assert_eq!(
+            found_mcp_opencode(&v).unwrap().command,
+            exe.display().to_string()
+        );
+        remove_mcp_opencode(&cfg).unwrap();
+        assert!(!mcp_registered_opencode(&cfg, exe));
+        let v2 = read_json_lenient(&cfg).unwrap();
+        assert!(v2["mcp"]["servers"]["other"].is_object());
+
+        // Managed plugin lifecycle.
+        let t = target_in(tmp.path(), "opencode");
+        let content = render_opencode_plugin(exe);
+        write_atomic(&t.file, content.as_bytes()).unwrap();
+        assert!(agent_hooks_installed(&t, exe));
+        let found = found_opencode_plugin_hooks(&t.file);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].subcommand, "hook --for opencode");
+        assert!(remove_target_hooks(&t, exe).unwrap());
+        assert!(!t.file.exists());
+    }
+
+    #[test]
+    fn antigravity_hooks_named_group_round_trip() {
+        let tmp = TempDir::new("antigravity-int");
+        let t = target_in(tmp.path(), "antigravity");
+        let exe = Path::new("/Applications/Callimachus.app/Contents/MacOS/callimachus");
+        std::fs::write(
+            &t.file,
+            r#"{"other-hook":{"SessionStart":[{"type":"command","command":"echo hi"}]}}"#,
+        )
+        .unwrap();
+
+        install_hooks_into(&t.file, t.specs, exe).unwrap();
+        assert!(agent_hooks_installed(&t, exe));
+        let v = read_json_lenient(&t.file).unwrap();
+        assert!(v["other-hook"]["SessionStart"].is_array());
+        assert!(v["callimachus"]["SessionStart"].is_array());
+        assert!(v["callimachus"]["Stop"].is_array());
+        let found = found_hooks(&v);
+        assert_eq!(found.len(), 2);
+
+        // Disabled group reports blocked & not installed.
+        let mut disabled = v.clone();
+        disabled["callimachus"]["enabled"] = json!(false);
+        std::fs::write(&t.file, serde_json::to_string_pretty(&disabled).unwrap()).unwrap();
+        assert!(hooks_blocked(&t).is_some());
+        assert!(!agent_hooks_installed(&t, exe));
+
+        // Uninstall strips callimachus group while keeping other-hook.
+        remove_target_hooks(&t, exe).unwrap();
+        let after = read_json_lenient(&t.file).unwrap();
+        assert!(after.get("callimachus").is_none());
+        assert!(after["other-hook"]["SessionStart"].is_array());
     }
 }

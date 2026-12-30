@@ -228,7 +228,7 @@
       "properties": {
         "agent": {
           "type": "string",
-          "description": "`claude`, `codex`, `gemini`, `copilot` or `cursor`."
+          "description": "`claude`, `codex`, `gemini`, `copilot`, `cursor`, `opencode` or `antigravity`."
         },
         "present": {
           "type": "boolean",

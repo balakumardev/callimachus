@@ -402,7 +402,7 @@ function OtherAgentsRow() {
   if (status.isPending) {
     return (
       <SettingRow title="Detected on this machine">
-        <Note>Looking for Codex, Cursor and Gemini CLI…</Note>
+        <Note>Looking for Codex, Cursor, Gemini CLI, OpenCode and Antigravity…</Note>
       </SettingRow>
     );
   }
@@ -417,7 +417,7 @@ function OtherAgentsRow() {
     return (
       <SettingRow
         title="Detected on this machine"
-        description="No other agents detected (Codex, Cursor or Gemini CLI)."
+        description="No other agents detected (Codex, Cursor, Gemini CLI, OpenCode or Antigravity)."
       />
     );
   }
@@ -532,6 +532,21 @@ const HOOK_AGENTS: Record<
     blockedFix: () => "Check the Hooks tab in Cursor's Customize view, then try again.",
     afterInstall:
       "Cursor reloads its hooks by itself, so new chats pick them up. Cursor does not wait for them, though: the first chat after Cursor starts, while its hooks load, or a first prompt sent right away can miss the memory.",
+  },
+  opencode: {
+    label: "OpenCode",
+    injects:
+      "Installs a managed OpenCode plugin that injects the repo's memory on session start, surfaces recurring-error playbooks when a tool fails, and queues idle or closed sessions for auto-distill.",
+    blockedFix: (configPath) => `Make sure the OpenCode config directory for ${configPath} exists, then try again.`,
+    afterInstall: "Restart OpenCode (or reload its plugins) so new sessions pick it up.",
+  },
+  antigravity: {
+    label: "Antigravity",
+    injects:
+      "Injects the repo's memory at SessionStart via Antigravity's hooks.json (imported Claude Code memories included, marked as such), or a recent-sessions digest while it has none. Also queues completed turns for auto-distill on Stop.",
+    blockedFix: (configPath) =>
+      `Remove "enabled": false from the "callimachus" group in ${configPath}, then try again.`,
+    afterInstall: "New Antigravity CLI sessions pick them up automatically.",
   },
 };
 

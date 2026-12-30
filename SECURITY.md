@@ -79,7 +79,7 @@ Specifically:
   providers. Retry state stores counters, file metadata and non-secret correction
   markers, never token contents.
 - **Agents you connect.** The MCP server, the SessionStart hooks (Claude Code,
-  and Codex, Gemini CLI, GitHub Copilot and Cursor when you turn theirs on), the optional
+  and Codex, Gemini CLI, GitHub Copilot, Cursor, OpenCode and Antigravity when you turn theirs on), the optional
   proactive-recall and error-playbook hooks, and the managed `AGENTS.md` /
   `CLAUDE.md` block hand excerpts of your history (search results, threads an
   agent asks for, project memory, the recorded fix of an error), redacted the
@@ -218,6 +218,15 @@ browser storage, no cross-site tracking.
   that Cursor also runs from `~/.claude/settings.json` only check whether the
   payload has a `cursor_version` field, and exit without reading anything else when
   it does.
+- The OpenCode and Antigravity memory hooks (also off until you turn them on)
+  follow the same local-only rules. OpenCode uses a managed plugin at
+  `~/.config/opencode/plugins/callimachus.js` that calls `cal hook --for opencode`,
+  `cal recall-error --for opencode` on tool errors, and `cal session-end --for opencode`
+  on idle/deleted sessions, reading only the session directory, id, and error text.
+  Antigravity writes a `callimachus` hook group into `~/.gemini/config/hooks.json`
+  running `cal hook --for antigravity` on `SessionStart` and
+  `cal session-end --for antigravity` on `Stop`, reading only `cwd`/`workspacePaths`
+  and `conversationId`.
 - The value ledger (`ledger.jsonl` next to the index, or `<name>.ledger.jsonl`
   for another index file) counts what the hooks and the MCP server did: one line
   per injection, recall hit or MCP tool call, with a timestamp and a short detail

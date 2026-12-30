@@ -81,7 +81,15 @@ fn valid_session_id(sid: &str) -> bool {
 
 /// The agent prefixes a session reference can carry, each resolved against its own
 /// source's threads (see [`resolve`]).
-const SESSION_PREFIXES: [&str; 5] = ["claude:", "codex:", "gemini:", "copilot:", "cursor:"];
+const SESSION_PREFIXES: [&str; 7] = [
+    "claude:",
+    "codex:",
+    "gemini:",
+    "copilot:",
+    "cursor:",
+    "opencode:",
+    "antigravity:",
+];
 
 fn valid_reference(reference: &str) -> bool {
     if let Some(sid) = SESSION_PREFIXES
@@ -169,6 +177,13 @@ const COPILOT_SESSION_KINDS: [&str; 2] = [
 /// `conversation_id`"), which is the composer id the Cursor indexer keys threads by, in
 /// state.vscdb, the agent transcripts and the CLI's chat stores alike (cursor.rs).
 const CURSOR_SESSION_KINDS: [&str; 1] = [crate::indexer::cursor::KIND];
+const OPENCODE_SESSION_KINDS: [&str; 1] = [crate::indexer::opencode::KIND];
+const ANTIGRAVITY_SESSION_KINDS: [&str; 1] = [crate::indexer::antigravity::KIND];
+
+/// The thread an OpenCode session id names, if it is indexed (used by `cal snapshot-hook --for opencode`).
+pub fn opencode_thread_for_session(conn: &Connection, sid: &str) -> Result<Option<i64>> {
+    thread_for_session_in(conn, &OPENCODE_SESSION_KINDS, sid)
+}
 
 /// Gemini CLI top-level chat files are `<project>/chats/session-<YYYY-MM-DDTHH-MM>-<first 8
 /// chars of the session id>.jsonl` (chatRecordingService.ts; subagent files nest one level
@@ -254,6 +269,12 @@ fn resolve(conn: &Connection, reference: &str) -> Result<Option<i64>> {
     }
     if let Some(sid) = reference.strip_prefix("cursor:") {
         return thread_for_session_in(conn, &CURSOR_SESSION_KINDS, sid);
+    }
+    if let Some(sid) = reference.strip_prefix("opencode:") {
+        return thread_for_session_in(conn, &OPENCODE_SESSION_KINDS, sid);
+    }
+    if let Some(sid) = reference.strip_prefix("antigravity:") {
+        return thread_for_session_in(conn, &ANTIGRAVITY_SESSION_KINDS, sid);
     }
     if let Some(sid) = reference.strip_prefix("claude:") {
         if !valid_session_id(sid) {

@@ -671,6 +671,8 @@ function agentHookRows(mode: "off" | "on" | "blocked" | "approve"): AgentHooksSt
     gemini: "Gemini CLI",
     copilot: "GitHub Copilot",
     cursor: "Cursor",
+    opencode: "OpenCode",
+    antigravity: "Antigravity",
   };
   const BLOCKED: Partial<Record<HookAgentId, string>> = {
     codex: "hooks are disabled in config.toml",
@@ -696,6 +698,8 @@ function agentHookRows(mode: "off" | "on" | "blocked" | "approve"): AgentHooksSt
     row("codex", `${HOME}/.codex/hooks.json`, `${HOME}/.codex`),
     row("cursor", `${HOME}/.cursor/hooks.json`, `${HOME}/.cursor`),
     row("gemini", `${HOME}/.gemini/settings.json`, `${HOME}/.gemini`),
+    row("opencode", `${HOME}/.config/opencode/plugins/callimachus.js`, `${HOME}/.config/opencode`),
+    row("antigravity", `${HOME}/.gemini/config/hooks.json`, `${HOME}/.gemini/config`),
     row("copilot", `${HOME}/.copilot/hooks/callimachus.json`, `${HOME}/.copilot`),
   ];
 }

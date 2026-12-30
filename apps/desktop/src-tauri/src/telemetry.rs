@@ -93,6 +93,7 @@ pub const SOURCES: &[&str] = &[
     "kilo",
     "copilot",
     "copilot_cli",
+    "antigravity",
     "in_app",
 ];
 
@@ -111,7 +112,14 @@ pub const PROVIDERS: &[&str] = &[
 ];
 
 /// Agents the app can wire its MCP server / hooks into.
-pub const AGENTS: &[&str] = &["claude_code", "codex", "cursor", "gemini"];
+pub const AGENTS: &[&str] = &[
+    "claude_code",
+    "codex",
+    "cursor",
+    "gemini",
+    "opencode",
+    "antigravity",
+];
 
 /// Settings whose *change* (never their value) may be reported.
 pub const SETTING_KEYS: &[&str] = &[

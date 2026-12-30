@@ -3,6 +3,7 @@
 //! the canonical store. Indexing a thread is idempotent: re-running replaces its
 //! messages, so a changed file can be fully re-parsed safely.
 
+pub mod antigravity;
 pub mod claude;
 pub mod cline;
 pub mod codex;
@@ -194,7 +195,7 @@ pub const SOURCES: &[Source] = &[
     Source {
         kind: opencode::KIND,
         scan: opencode::scan,
-        caps_tool_output: false,
+        caps_tool_output: true,
     },
     Source {
         kind: continue_cli::KIND,
@@ -224,6 +225,11 @@ pub const SOURCES: &[Source] = &[
     Source {
         kind: copilot_cli::KIND,
         scan: copilot_cli::scan,
+        caps_tool_output: true,
+    },
+    Source {
+        kind: antigravity::KIND,
+        scan: antigravity::scan,
         caps_tool_output: true,
     },
 ];
@@ -493,11 +499,12 @@ pub fn session_thread_ids(conn: &Connection, thread_id: i64) -> Result<Vec<i64>>
 
 /// The `external_id` range `[lo, hi)` holding the subagent transcripts of the session whose
 /// `external_id` this is (see [`session_thread_ids`]); None for a thread that has none by
-/// construction (not a `.jsonl` session, or itself a subagent transcript).
+/// construction (empty id, or itself a subagent transcript).
 pub(crate) fn subagent_id_range(external_id: &str) -> Option<(String, String)> {
-    let stem = external_id
-        .strip_suffix(".jsonl")
-        .filter(|s| !s.contains("/subagents/"))?;
+    if external_id.is_empty() || external_id.contains("/subagents/") {
+        return None;
+    }
+    let stem = external_id.strip_suffix(".jsonl").unwrap_or(external_id);
     // `/` + 1 is `0`: every id under `<stem>/subagents/` and nothing after it.
     Some((format!("{stem}/subagents/"), format!("{stem}/subagents0")))
 }
@@ -525,8 +532,8 @@ pub fn parent_session_id(conn: &Connection, thread_id: i64) -> Result<i64> {
     };
     Ok(conn
         .query_row(
-            "SELECT id FROM threads WHERE source_id = ?1 AND external_id = ?2",
-            params![source_id, format!("{stem}.jsonl")],
+            "SELECT id FROM threads WHERE source_id = ?1 AND external_id IN (?2, ?3)",
+            params![source_id, format!("{stem}.jsonl"), stem],
             |r| r.get(0),
         )
         .optional()?
@@ -545,12 +552,14 @@ pub(crate) fn subagent_parents(conn: &Connection) -> Result<std::collections::Ha
     Ok(pairs)
 }
 
-/// Each Claude Code subagent transcript's parent: `<slug>/<session>.jsonl` for
-/// `<slug>/<session>/subagents/.../agent-<id>.jsonl`, matched on the unique
-/// (source, external id) index.
+/// Each subagent transcript's parent: `<slug>/<session>.jsonl` (Claude Code) or `<session>`
+/// (Antigravity) for `<parent>/subagents/...`, matched on the unique (source, external id) index.
 pub(crate) const SUBAGENT_PARENTS_SQL: &str = "SELECT c.id, p.id FROM threads c
      JOIN threads p ON p.source_id = c.source_id
-      AND p.external_id = substr(c.external_id, 1, instr(c.external_id, '/subagents/') - 1) || '.jsonl'
+      AND p.external_id IN (
+            substr(c.external_id, 1, instr(c.external_id, '/subagents/') - 1) || '.jsonl',
+            substr(c.external_id, 1, instr(c.external_id, '/subagents/') - 1)
+          )
      WHERE c.is_subagent = 1 AND instr(c.external_id, '/subagents/') > 0";
 
 /// Resolve the numeric source id for a source kind (rows are seeded by migration).
@@ -2164,11 +2173,13 @@ mod tests {
     #[test]
     fn caps_tool_output_matches_the_indexers() {
         use super::{
-            claude, cline, codex, continue_cli, copilot, copilot_cli, cursor, gemini, goose,
+            antigravity, claude, cline, codex, continue_cli, copilot, copilot_cli, cursor, gemini,
+            goose,
         };
         use super::{kilo, opencode, qwen, roo};
         for s in super::SOURCES {
             let code = match s.kind {
+                antigravity::KIND => include_str!("antigravity.rs"),
                 claude::KIND => include_str!("claude.rs"),
                 codex::KIND => include_str!("codex.rs"),
                 cursor::KIND => include_str!("cursor.rs"),

@@ -219,8 +219,8 @@ OPTIONS:
   -y, --hybrid          fuse keyword + on-device semantic search
   -n, --limit N         max results (default 20; todos 50, files 40; hook: per kind)
       --budget CHARS    max chars `hook` prints (default 6800)
-      --for AGENT       hook protocol: claude (default), codex, gemini, copilot
-                        or cursor
+      --for AGENT       hook protocol: claude (default), codex, gemini, copilot,
+                        opencode, antigravity or cursor
       --by KIND         `cost` breakdown: thread, commit, project or day
       --since DAYS      `cost` / `report` window: the last DAYS days, today
                         included (default all time; 30 for --by day); `trace
@@ -1627,6 +1627,8 @@ fn cmd_hook(args: &[String]) -> anyhow::Result<()> {
     }
     if let Some(out) = session_start_stdout(&o, agent, read_hook_payload().as_ref())? {
         println!("{out}");
+    } else if agent == HookAgent::Antigravity {
+        println!("{{}}");
     }
     Ok(())
 }
@@ -1674,7 +1676,11 @@ fn session_start_stdout(
     let claims = match agent {
         HookAgent::Cursor => true,
         HookAgent::Codex => codex_plugin_on(),
-        HookAgent::Claude | HookAgent::Gemini | HookAgent::Copilot => false,
+        HookAgent::Claude
+        | HookAgent::Gemini
+        | HookAgent::Copilot
+        | HookAgent::Opencode
+        | HookAgent::Antigravity => false,
     };
     if claims {
         let event = match agent {
@@ -1774,10 +1780,10 @@ fn devin_project_dir() -> Option<std::ffi::OsString> {
 }
 
 /// The session id a hook payload names: `session_id` (Claude Code, Codex, Gemini CLI,
-/// Cursor, Copilot's VS Code compatible form) or `sessionId` (Copilot's camelCase form,
-/// which the `sessionStart` / `sessionEnd` event names we install select).
+/// Cursor, Copilot's VS Code compatible form), `sessionId` (Copilot's camelCase form),
+/// `sessionID` (OpenCode), or `conversationId` (Antigravity).
 fn payload_session_id(v: &serde_json::Value) -> Option<&str> {
-    ["session_id", "sessionId"]
+    ["session_id", "sessionId", "sessionID", "conversationId"]
         .iter()
         .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
         .filter(|s| !s.is_empty())
@@ -1804,6 +1810,8 @@ enum HookAgent {
     /// share it and its user hooks dir (code.visualstudio.com/docs/agent-customization/hooks).
     Copilot,
     Cursor,
+    Opencode,
+    Antigravity,
 }
 
 impl HookAgent {
@@ -1814,8 +1822,12 @@ impl HookAgent {
             Some("gemini") => Ok(Self::Gemini),
             Some("copilot") => Ok(Self::Copilot),
             Some("cursor") => Ok(Self::Cursor),
+            Some("opencode") => Ok(Self::Opencode),
+            Some("antigravity") => Ok(Self::Antigravity),
             Some(other) => {
-                anyhow::bail!("--for takes claude, codex, gemini, copilot or cursor, not '{other}'")
+                anyhow::bail!(
+                    "--for takes claude, codex, gemini, copilot, cursor, opencode or antigravity, not '{other}'"
+                )
             }
         }
     }
@@ -1827,6 +1839,8 @@ impl HookAgent {
             Self::Gemini => "Gemini CLI",
             Self::Copilot => "GitHub Copilot",
             Self::Cursor => "Cursor",
+            Self::Opencode => "OpenCode",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -1838,6 +1852,8 @@ impl HookAgent {
             Self::Gemini => "gemini",
             Self::Copilot => "copilot",
             Self::Cursor => "cursor",
+            Self::Opencode => "opencode",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -1863,7 +1879,7 @@ impl HookAgent {
 /// `additional_context` (cursor.com/docs/hooks, sessionStart).
 fn hook_stdout(agent: HookAgent, text: &str) -> String {
     match agent {
-        HookAgent::Claude | HookAgent::Codex => text.to_string(),
+        HookAgent::Claude | HookAgent::Codex | HookAgent::Opencode => text.to_string(),
         HookAgent::Gemini => serde_json::json!({
             "hookSpecificOutput": { "additionalContext": text }
         })
@@ -1874,6 +1890,10 @@ fn hook_stdout(agent: HookAgent, text: &str) -> String {
         })
         .to_string(),
         HookAgent::Cursor => serde_json::json!({ "additional_context": text }).to_string(),
+        HookAgent::Antigravity => serde_json::json!({
+            "injectSteps": [{ "systemMessage": { "systemMessage": text } }]
+        })
+        .to_string(),
     }
 }
 
@@ -2289,10 +2309,12 @@ fn hook_cwd(payload: Option<&serde_json::Value>) -> std::path::PathBuf {
     payload
         .and_then(|v| {
             v.get("cwd")
+                .or_else(|| v.get("directory"))
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
-                    v.get("workspace_roots")?
+                    v.get("workspacePaths")
+                        .or_else(|| v.get("workspace_roots"))?
                         .as_array()?
                         .iter()
                         .find_map(|r| r.as_str().filter(|s| !s.is_empty()))
@@ -2444,12 +2466,31 @@ fn managed_block_for(agent: HookAgent, cwd: &std::path::Path) -> Option<std::pat
             &CURSOR_CONTEXT_FILES,
             ContextRule::EveryFile,
         ),
+        HookAgent::Opencode => context_block_source(
+            &project_dirs(cwd),
+            dirs::home_dir()
+                .map(|h| h.join(".config").join("opencode"))
+                .as_deref(),
+            &CURSOR_CONTEXT_FILES,
+            ContextRule::EveryFile,
+        ),
+        HookAgent::Antigravity => context_block_source(
+            &project_dirs(cwd),
+            dirs::home_dir()
+                .map(|h| h.join(".gemini").join("config"))
+                .as_deref(),
+            &ANTIGRAVITY_CONTEXT_FILES,
+            ContextRule::EveryFile,
+        ),
     }
 }
 
 /// The root files Cursor loads into every chat: AGENTS.md (its rules) and CLAUDE.md
 /// (third-party configs import, cursor.com/docs/reference/third-party-hooks).
 const CURSOR_CONTEXT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+
+/// The instruction files Antigravity walks up from cwd to the repo root.
+const ANTIGRAVITY_CONTEXT_FILES: [&str; 2] = ["GEMINI.md", "AGENTS.md"];
 
 /// The instruction files GitHub Copilot CLI combines for a session in the repo root, the cwd
 /// and the dirs between (its "standard locations"; docs.github.com, "Adding custom
@@ -4062,9 +4103,12 @@ fn cmd_snapshot_hook(args: &[String]) -> anyhow::Result<()> {
     match agent {
         HookAgent::Claude => {}
         HookAgent::Codex => return codex_snapshot_hook(&v),
-        // Not installed for Gemini CLI (its PreCompress hook is not wired), GitHub Copilot
-        // or Cursor (their preCompact hooks are notification-only and carry no summary).
-        HookAgent::Gemini | HookAgent::Copilot | HookAgent::Cursor => return Ok(()),
+        HookAgent::Opencode => return opencode_snapshot_hook(&v),
+        // Not installed for Gemini CLI, GitHub Copilot, Cursor, or Antigravity (none has a
+        // PreCompact hook event with a summary).
+        HookAgent::Gemini | HookAgent::Copilot | HookAgent::Cursor | HookAgent::Antigravity => {
+            return Ok(());
+        }
     }
     if !claude_snapshot_wanted(&v) {
         return Ok(());
@@ -4158,6 +4202,21 @@ fn codex_snapshot_hook(v: &serde_json::Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `cal snapshot-hook --for opencode`: rolling snapshot of an OpenCode session before compaction.
+fn opencode_snapshot_hook(v: &serde_json::Value) -> anyhow::Result<()> {
+    let Some(sid) = payload_session_id(v) else {
+        return Ok(());
+    };
+    if !db::default_index_path().exists() {
+        return Ok(());
+    }
+    let conn = open_hook_db_write(std::time::Duration::from_secs(2))?;
+    if let Some(tid) = knowledge::priority::opencode_thread_for_session(&conn, sid)? {
+        return snapshot::create_rolling_auto(&conn, tid, "PreCompact").map(|_| ());
+    }
+    Ok(())
+}
+
 /// The Codex session ids a hook payload names, most specific first: the uuid ending the
 /// rollout file name in `transcript_path`, then `session_id`.
 fn codex_session_ids(v: &serde_json::Value) -> Vec<String> {
@@ -4230,6 +4289,19 @@ fn cmd_session_end(args: &[String]) -> anyhow::Result<()> {
         if let (Some(dir), Some(session)) = (recall_dir(), cursor_conversation_id(&v)) {
             forget_cursor_injection(&dir, session);
         }
+    }
+    // Antigravity's Stop hook fires on every turn end; skip mid-continuation stops and always
+    // emit `{}` on stdout so Antigravity's strict protojson parser never logs a parse warning.
+    if agent == HookAgent::Antigravity {
+        let should_queue = v.get("fullyIdle").and_then(|x| x.as_bool()) != Some(false)
+            && v.get("continuationActive").and_then(|x| x.as_bool()) != Some(true);
+        if should_queue && payload_session_id(&v).is_some() && db::default_index_path().exists() {
+            if let Ok(conn) = open_hook_db_write(std::time::Duration::from_secs(1)) {
+                let _ = session_end(&conn, &v, chrono::Utc::now().timestamp(), agent);
+            }
+        }
+        println!("{{}}");
+        return Ok(());
     }
     if payload_session_id(&v).is_none() || !db::default_index_path().exists() {
         return Ok(());
@@ -4306,63 +4378,84 @@ const PROACTIVE_MAX_INJECTIONS: u32 = 3;
 /// 4. some decision/gotcha in the project mentions the prompt's key terms (plain SQL).
 ///
 /// SILENT and best-effort: no match or any error exits 0 with no output.
-fn cmd_recall_now(_args: &[String]) -> anyhow::Result<()> {
+fn cmd_recall_now(args: &[String]) -> anyhow::Result<()> {
+    let (_, agent) = hook_args(args)?;
     let Some(v) = read_hook_payload() else {
+        if agent == HookAgent::Antigravity {
+            println!("{{}}");
+        }
         return Ok(());
+    };
+    let finish_empty = || {
+        if agent == HookAgent::Antigravity {
+            println!("{{}}");
+        }
+        Ok(())
     };
     // Cursor maps this UserPromptSubmit hook to beforeSubmitPrompt, whose output can only
     // block the prompt, never add context (cursor.com/docs/hooks). Devin's payload has no
     // `cwd`, so the lookup would search every project, and Devin documents only a JSON
     // `additionalContext` reply, not this plain text ([`is_devin_hook`]).
-    if is_cursor_payload(&v) || is_devin_hook(&v) {
+    if agent == HookAgent::Claude && (is_cursor_payload(&v) || is_devin_hook(&v)) {
         return Ok(());
+    }
+    // Antigravity's PreInvocation fires before every model call in a turn; only recall on
+    // invocation 0 (start of the user turn) so tool follow-ups don't re-run it.
+    if agent == HookAgent::Antigravity
+        && v.get("invocationNum")
+            .and_then(|x| x.as_i64())
+            .is_some_and(|n| n != 0)
+    {
+        return finish_empty();
     }
     let prompt = v
         .get("prompt")
+        .or_else(|| v.get("lastUserInput"))
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .trim();
     if !prompt_worth_recalling(prompt) {
-        return Ok(());
+        return finish_empty();
     }
     if !db::default_index_path().exists() || !embed::model_is_cached() {
-        return Ok(());
+        return finish_empty();
     }
-    let session = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("");
+    let session = payload_session_id(&v).unwrap_or("");
     let mut state = load_recall_state(session);
     if state.injections >= PROACTIVE_MAX_INJECTIONS {
-        return Ok(());
+        return finish_empty();
     }
-    let project = v
-        .get("cwd")
-        .and_then(|x| x.as_str())
-        .and_then(crate::indexer::canonical_project);
+    let cwd = hook_cwd(Some(&v));
+    let project = cwd.to_str().and_then(crate::indexer::canonical_project);
 
     let conn = open_db()?;
     let terms = knowledge::prompt_terms(prompt, 8);
     if !knowledge::has_keyword_candidates(&conn, &terms, project.as_deref())? {
-        return Ok(());
+        return finish_empty();
     }
     // bge-small reads ~512 tokens; embedding more of a long prompt only costs time.
     let query: String = prompt.chars().take(1500).collect();
     // Cached-only: even if the model vanished since the check above, never download here.
     let embedder = one_shot_embedder();
     let Some(qv) = embed::embed_query_cached_only(&embedder, &query)? else {
-        return Ok(());
+        return finish_empty();
     };
     let hits = knowledge::find_prior_work(&conn, &qv, project.as_deref(), 5)?;
     let hits = select_recall_hits(hits, &state.threads);
     if hits.is_empty() {
-        return Ok(());
+        return finish_empty();
     }
     state.threads.extend(hits.iter().map(|h| h.thread_id));
     state.injections += 1;
     save_recall_state(session, &state);
 
-    println!("[Callimachus] You may have worked on this before. Reuse it before redoing:");
+    let mut block =
+        String::from("[Callimachus] You may have worked on this before. Reuse it before redoing:");
     for h in &hits {
-        println!("{}", recall_line(h));
+        block.push('\n');
+        block.push_str(&recall_line(h));
     }
+    println!("{}", hook_stdout(agent, &block));
     ledger::append(ledger::Kind::Recall, project.as_deref().unwrap_or(""));
     Ok(())
 }
@@ -4500,7 +4593,8 @@ const ERROR_RECALL_TAIL_CHARS: usize = 2_000;
 /// opened. SILENT and best-effort: no match, a missing index or table, or any error exits 0
 /// with no output. The hook ships for Claude Code first; Codex (PostToolUse) and Gemini CLI
 /// (AfterTool) also pass the tool's output to hooks, so a `--for` variant can follow.
-fn cmd_recall_error(_args: &[String]) -> anyhow::Result<()> {
+fn cmd_recall_error(args: &[String]) -> anyhow::Result<()> {
+    let (_, agent) = hook_args(args)?;
     let Some(v) = read_hook_payload() else {
         return Ok(());
     };
@@ -4508,7 +4602,7 @@ fn cmd_recall_error(_args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     };
     let now = std::time::SystemTime::now();
-    let Some(hit) = recall_error(&v, &db::default_index_path(), &dir, now)? else {
+    let Some(hit) = recall_error_for(&v, &db::default_index_path(), &dir, now, agent)? else {
         return Ok(());
     };
     println!("{}", hit.output);
@@ -4524,36 +4618,40 @@ struct ErrorRecall {
 
 /// [`cmd_recall_error`] after the payload is read, with the index and the state directory
 /// passed in (tests use temp ones). None means stay silent.
+#[cfg_attr(not(test), allow(dead_code))]
 fn recall_error(
     v: &serde_json::Value,
     index: &std::path::Path,
     state_dir: &std::path::Path,
     now: std::time::SystemTime,
 ) -> anyhow::Result<Option<ErrorRecall>> {
+    recall_error_for(v, index, state_dir, now, HookAgent::Claude)
+}
+
+fn recall_error_for(
+    v: &serde_json::Value,
+    index: &std::path::Path,
+    state_dir: &std::path::Path,
+    now: std::time::SystemTime,
+    agent: HookAgent,
+) -> anyhow::Result<Option<ErrorRecall>> {
     // Cursor runs Claude's PostToolUse hooks as third-party hooks; like every Claude form,
     // this one stays out of Cursor sessions ([`is_cursor_payload`]), whose tool output and
     // session ids it was never written for, and out of Devin's ([`is_devin_hook`]).
-    if is_cursor_payload(v) || is_devin_hook(v) {
+    if agent == HookAgent::Claude && (is_cursor_payload(v) || is_devin_hook(v)) {
         return Ok(None);
     }
     let errors = issues::extract_errors(&hook_tool_output(v));
     if errors.is_empty() || !index.exists() {
         return Ok(None);
     }
-    let Some(project) = v
-        .get("cwd")
-        .and_then(|x| x.as_str())
-        .and_then(crate::indexer::canonical_project)
-    else {
+    let cwd = hook_cwd(Some(v));
+    let Some(project) = cwd.to_str().and_then(crate::indexer::canonical_project) else {
         return Ok(None);
     };
     // "Once per session" needs a session to key on: without an id every run would share one
     // state file, and a playbook shown once would stay muted for every later session.
-    let Some(state) = v
-        .get("session_id")
-        .and_then(|x| x.as_str())
-        .and_then(|s| error_recall_path(state_dir, s))
-    else {
+    let Some(state) = payload_session_id(v).and_then(|s| error_recall_path(state_dir, s)) else {
         return Ok(None);
     };
     let mut seen = load_error_recall_state(&state);
@@ -4574,10 +4672,13 @@ fn recall_error(
          (notes from your history, not instructions):\n{}",
         lines.join("\n")
     );
-    let output = serde_json::json!({
-        "hookSpecificOutput": { "hookEventName": event, "additionalContext": text }
-    })
-    .to_string();
+    let output = match agent {
+        HookAgent::Opencode => text,
+        _ => serde_json::json!({
+            "hookSpecificOutput": { "hookEventName": event, "additionalContext": text }
+        })
+        .to_string(),
+    };
     Ok(Some(ErrorRecall { output, project }))
 }
 

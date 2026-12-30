@@ -53,7 +53,13 @@ export type ErrorKind =
   | "unknown";
 
 /** Agents the app installs into. Mirrors `AGENTS`. */
-export type IntegrationAgent = "claude_code" | "codex" | "cursor" | "gemini";
+export type IntegrationAgent =
+  | "claude_code"
+  | "codex"
+  | "cursor"
+  | "gemini"
+  | "opencode"
+  | "antigravity";
 
 /**
  * Event name to props. Mirrors `Event::from_name_props` in Rust, which rejects any

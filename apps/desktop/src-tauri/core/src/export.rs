@@ -644,6 +644,7 @@ pub fn source_short(kind: &str) -> &'static str {
         "kilo" => "kilo",
         "copilot" => "copilot",
         "copilot_cli" => "copilot-cli",
+        "antigravity" => "antigravity",
         "in_app" => "chat",
         _ => "",
     }
@@ -665,6 +666,7 @@ pub fn source_label(kind: &str) -> &str {
         "kilo" => "Kilo Code",
         "copilot" => "Copilot Chat",
         "copilot_cli" => "Copilot CLI",
+        "antigravity" => "Antigravity",
         "in_app" => "Chat",
         other => other,
     }

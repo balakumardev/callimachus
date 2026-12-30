@@ -460,7 +460,27 @@ fn open_with(path: &Path, busy: Duration, upgrade_wait: Duration) -> Result<Conn
     conn.pragma_update(None, "journal_size_limit", 67_108_864_i64)?; // cap -wal at 64 MiB
 
     migrate(&mut conn, busy, upgrade_wait)?;
+    ensure_registered_sources(&conn)?;
     Ok(conn)
+}
+
+/// Ensure every compiled-in indexer source exists in `sources` without requiring a schema
+/// version bump. Read-only check first so steady-state opens take no write lock.
+fn ensure_registered_sources(conn: &Connection) -> Result<()> {
+    for source in crate::indexer::SOURCES {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sources WHERE kind = ?1)",
+            [source.kind],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute(
+                "INSERT OR IGNORE INTO sources (kind) VALUES (?1)",
+                [source.kind],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Bring the schema up to date, safely against other processes doing the same.
@@ -1217,7 +1237,7 @@ mod tests {
         let sources: i64 = conn
             .query_row("SELECT COUNT(*) FROM sources", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(sources, 14, "pooled read sees the migrated schema");
+        assert_eq!(sources, 15, "pooled read sees the migrated schema");
         // vec0 must be loaded on pooled connections for KNN reads.
         let ver: String = conn
             .query_row("SELECT vec_version()", [], |r| r.get(0))
@@ -1436,7 +1456,7 @@ mod tests {
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM sources", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 14, "fourteen source kinds seeded");
+        assert_eq!(n, 15, "fifteen source kinds seeded");
     }
 
     #[test]

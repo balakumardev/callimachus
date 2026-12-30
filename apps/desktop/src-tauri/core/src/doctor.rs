@@ -794,7 +794,7 @@ pub fn render(d: &Doctor) -> String {
         };
         let _ = writeln!(
             out,
-            "  {:<8} {}{}; {}",
+            "  {:<12} {}{}; {}",
             a.agent,
             if a.plugin { "plugin enabled; " } else { "" },
             hooks,

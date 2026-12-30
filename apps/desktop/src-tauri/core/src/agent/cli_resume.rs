@@ -57,6 +57,19 @@ pub fn resume_command(
         "cursor" => bail!(
             "This thread is an editor chat, which the Cursor CLI can't resume. Open it in Cursor instead."
         ),
+        "opencode" => Ok(ResumeCommand {
+            program: "opencode".into(),
+            args: vec!["--session".into(), external_id.to_string()],
+            cwd: project_path.map(str::to_string),
+        }),
+        "antigravity" => {
+            let session = antigravity_session_id(external_id, is_subagent);
+            Ok(ResumeCommand {
+                program: "agy".into(),
+                args: vec!["--resume".into(), session],
+                cwd: project_path.map(str::to_string),
+            })
+        }
         "in_app" => bail!("This is an in-app chat; continue it in the Chat tab"),
         other => bail!("unknown source: {other}"),
     }
@@ -78,6 +91,20 @@ fn claude_session_id(external_id: &str, is_subagent: bool) -> String {
             .last()
             .map(|f| f.strip_suffix(".jsonl").unwrap_or(f).to_string())
             .unwrap_or_default()
+    }
+}
+
+/// Antigravity external_id is `<conv-uuid>` for top-level sessions or
+/// `<parent-uuid>/subagents/<child-uuid>` for subagent transcripts. Resuming a subagent
+/// reopens its parent conversation.
+fn antigravity_session_id(external_id: &str, is_subagent: bool) -> String {
+    if is_subagent {
+        external_id
+            .split_once("/subagents/")
+            .map(|(parent, _)| parent.to_string())
+            .unwrap_or_else(|| external_id.to_string())
+    } else {
+        external_id.to_string()
     }
 }
 
@@ -141,13 +168,26 @@ pub fn launch_with_context_memory(
     terminal: Option<&str>,
 ) -> Result<String> {
     let file = write_context_file(context_md)?;
+    let prompt = context_prompt(&file);
+    let args = context_launch_args(program, prompt);
     let cmd = ResumeCommand {
         program: program.to_string(),
-        args: vec![context_prompt(&file)],
+        args,
         cwd: project_path.map(str::to_string),
     };
     open_in_terminal(&cmd, has_memory_block, terminal)?;
     Ok(file.to_string_lossy().into_owned())
+}
+
+/// CLI arguments to start `program` interactively with an initial prompt.
+/// OpenCode takes `--prompt <text>` (positional is a directory); Antigravity takes
+/// `--prompt-interactive <text>`; Claude/Codex/Cursor/Gemini take a positional prompt.
+fn context_launch_args(program: &str, prompt: String) -> Vec<String> {
+    match program {
+        "opencode" => vec!["--prompt".into(), prompt],
+        "agy" => vec!["--prompt-interactive".into(), prompt],
+        _ => vec![prompt],
+    }
 }
 
 /// Whether `launch` / `launch_with_context` can open a terminal here.
@@ -692,6 +732,37 @@ mod tests {
         assert_eq!(pick_terminal(Some("iterm"), &installed).id, "terminal");
         assert_eq!(pick_terminal(Some("nonsense"), &installed).id, "terminal");
         assert_eq!(pick_terminal(None, &installed).id, "terminal");
+    }
+
+    #[test]
+    fn opencode_and_antigravity_resume_and_context_args() {
+        let oc = resume_command("opencode", "ses_abc", false, Some("/repo"), false).unwrap();
+        assert_eq!(oc.program, "opencode");
+        assert_eq!(oc.args, ["--session", "ses_abc"]);
+
+        let agy = resume_command("antigravity", "conv-123", false, Some("/repo"), false).unwrap();
+        assert_eq!(agy.program, "agy");
+        assert_eq!(agy.args, ["--resume", "conv-123"]);
+
+        let agy_sub = resume_command(
+            "antigravity",
+            "parent-1/subagents/child-2",
+            true,
+            Some("/repo"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(agy_sub.args, ["--resume", "parent-1"]);
+
+        assert_eq!(
+            context_launch_args("opencode", "hi".into()),
+            ["--prompt", "hi"]
+        );
+        assert_eq!(
+            context_launch_args("agy", "hi".into()),
+            ["--prompt-interactive", "hi"]
+        );
+        assert_eq!(context_launch_args("claude", "hi".into()), ["hi"]);
     }
 
     #[cfg(unix)]

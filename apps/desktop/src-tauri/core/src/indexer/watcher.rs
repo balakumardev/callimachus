@@ -112,6 +112,13 @@ fn is_event_journal(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "jsonl")
 }
 
+/// Antigravity CLI's `brain/` filter: only conversation transcript journals, skipping
+/// scratch files, media blobs and step output dumps.
+fn is_antigravity_transcript(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n == "transcript_full.jsonl" || n == "transcript.jsonl")
+}
+
 /// Stores to watch, each tagged with the source kind it belongs to.
 fn watch_targets() -> Vec<Target> {
     let mut v = Vec::new();
@@ -201,6 +208,12 @@ fn watch_targets() -> Vec<Target> {
         v.push(Target {
             accept: workspaces.then_some(in_chat_sessions as fn(&Path) -> bool),
             ..Target::new(p, super::copilot::KIND)
+        });
+    }
+    if let Some(p) = super::antigravity::brain_root() {
+        v.push(Target {
+            accept: Some(is_antigravity_transcript),
+            ..Target::new(p, super::antigravity::KIND)
         });
     }
     v

@@ -34,6 +34,7 @@ export type SourceKind =
   | "kilo"
   | "copilot"
   | "copilot_cli"
+  | "antigravity"
   | "in_app";
 
 export interface DbStats {
@@ -1429,7 +1430,7 @@ export interface AgentIntegration {
 }
 
 /** An agent whose own hook system Callimachus can install memory hooks into. */
-export type HookAgentId = "codex" | "gemini" | "copilot" | "cursor";
+export type HookAgentId = "codex" | "gemini" | "copilot" | "cursor" | "opencode" | "antigravity";
 
 // One agent's memory-hook state (`agent_hooks_status`).
 export interface AgentHooksStatus {
@@ -1520,6 +1521,8 @@ export const OPEN_TARGETS = [
   { program: "codex", label: "Codex" },
   { program: "cursor-agent", label: "Cursor" },
   { program: "gemini", label: "Gemini" },
+  { program: "opencode", label: "OpenCode" },
+  { program: "agy", label: "Antigravity" },
 ] as const;
 
 export const SOURCE_LABELS: Record<SourceKind, string> = {
@@ -1536,6 +1539,7 @@ export const SOURCE_LABELS: Record<SourceKind, string> = {
   kilo: "Kilo Code",
   copilot: "Copilot Chat",
   copilot_cli: "Copilot CLI",
+  antigravity: "Antigravity",
   in_app: "Chat",
 };
 
@@ -1558,4 +1562,5 @@ export const INDEXABLE_SOURCES: SourceKind[] = [
   "kilo",
   "copilot",
   "copilot_cli",
+  "antigravity",
 ];
