@@ -4272,6 +4272,9 @@ fn is_uuid(s: &str) -> bool {
 fn cmd_session_end(args: &[String]) -> anyhow::Result<()> {
     let (_, agent) = hook_args(args)?;
     let Some(v) = read_hook_payload() else {
+        if agent == HookAgent::Antigravity {
+            println!("{{\"decision\":\"\"}}");
+        }
         return Ok(());
     };
     // Neither a Cursor chat nor a Devin session is a Claude thread: queuing one as
@@ -4291,7 +4294,7 @@ fn cmd_session_end(args: &[String]) -> anyhow::Result<()> {
         }
     }
     // Antigravity's Stop hook fires on every turn end; skip mid-continuation stops and always
-    // emit `{}` on stdout so Antigravity's strict protojson parser never logs a parse warning.
+    // emit `{"decision":""}` on stdout so Antigravity's strict protojson parser accepts the stop.
     if agent == HookAgent::Antigravity {
         let should_queue = v.get("fullyIdle").and_then(|x| x.as_bool()) != Some(false)
             && v.get("continuationActive").and_then(|x| x.as_bool()) != Some(true);
@@ -4300,7 +4303,7 @@ fn cmd_session_end(args: &[String]) -> anyhow::Result<()> {
                 let _ = session_end(&conn, &v, chrono::Utc::now().timestamp(), agent);
             }
         }
-        println!("{{}}");
+        println!("{{\"decision\":\"\"}}");
         return Ok(());
     }
     if payload_session_id(&v).is_none() || !db::default_index_path().exists() {

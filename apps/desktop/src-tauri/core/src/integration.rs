@@ -3995,8 +3995,10 @@ function runCal(args, payload, timeout = 8000) {{
 }}
 
 export default {{
-  name: "callimachus",
+  id: "callimachus",
   async setup(ctx) {{
+    const controller = new AbortController();
+    const registrations = [];
     const injected = new Set();
     const pending = new Map();
     const dirs = new Map();
@@ -4004,68 +4006,99 @@ export default {{
     async function sessionInfo(sessionID, signal) {{
       if (!sessionID) return null;
       if (dirs.has(sessionID)) return dirs.get(sessionID);
+      const fallback = ctx.location?.directory || process.cwd();
       try {{
         const s = await ctx.session?.get?.({{ sessionID }}, {{ signal }});
-        const info = {{ cwd: s?.directory || process.cwd(), isChild: Boolean(s?.parentID || s?.parent_id) }};
+        const cwd = s?.location?.directory || s?.directory || fallback;
+        const info = {{ cwd, isChild: Boolean(s?.parentID || s?.parent_id) }};
         dirs.set(sessionID, info);
         return info;
       }} catch {{
-        return {{ cwd: process.cwd(), isChild: false }};
+        return {{ cwd: fallback, isChild: false }};
       }}
     }}
 
     if (ctx.session?.hook) {{
-      await ctx.session.hook("prompt", async (event) => {{
-        const sid = event?.sessionID;
-        if (!sid || injected.has(sid) || process.env.CALLIMACHUS_SKIP_HOOK === "1") return;
-        const info = await sessionInfo(sid);
-        if (!info || info.isChild) return;
-        injected.add(sid);
-        const out = runCal(["hook", "--for", "opencode"], {{ cwd: info.cwd, sessionID: sid }});
-        if (out) pending.set(sid, out);
-      }});
+      registrations.push(
+        await ctx.session.hook("prompt", async (event) => {{
+          const sid = event?.sessionID;
+          if (!sid || injected.has(sid) || process.env.CALLIMACHUS_SKIP_HOOK === "1") return;
+          const info = await sessionInfo(sid, controller.signal);
+          if (!info || info.isChild) return;
+          injected.add(sid);
+          const out = runCal(["hook", "--for", "opencode"], {{ cwd: info.cwd, sessionID: sid }});
+          if (out) pending.set(sid, out);
+        }}),
+      );
 
-      await ctx.session.hook("context", (event) => {{
-        const sid = event?.sessionID;
-        if (!sid) return;
-        const text = pending.get(sid);
-        if (!text) return;
-        pending.delete(sid);
-        event.system?.push({{ type: "text", text }});
-      }});
+      registrations.push(
+        await ctx.session.hook("context", (event) => {{
+          const sid = event?.sessionID;
+          if (!sid) return;
+          const text = pending.get(sid);
+          if (!text) return;
+          pending.delete(sid);
+          event.system?.push({{ type: "text", text }});
+        }}),
+      );
     }}
 
     if (ctx.tool?.hook) {{
-      await ctx.tool.hook("execute.after", async (event) => {{
-        const sid = event?.sessionID;
-        if (!sid || event?.status !== "error") return;
-        const info = await sessionInfo(sid);
-        const err = typeof event.error === "string" ? event.error : event.error?.message || "";
-        if (!err) return;
-        const out = runCal(
-          ["recall-error", "--for", "opencode"],
-          {{ cwd: info?.cwd || process.cwd(), sessionID: sid, error: err }},
-          4000,
-        );
-        if (out) {{
-          const prev = pending.get(sid);
-          pending.set(sid, prev ? `${{prev}}\n\n${{out}}` : out);
-        }}
-      }});
+      registrations.push(
+        await ctx.tool.hook("execute.after", async (event) => {{
+          const sid = event?.sessionID;
+          if (!sid || (event?.status !== "error" && event?.status !== "failed")) return;
+          const info = await sessionInfo(sid, controller.signal);
+          const err =
+            typeof event.error === "string"
+              ? event.error
+              : event.error?.message || (typeof event.output === "string" ? event.output : "");
+          if (!err) return;
+          const out = runCal(
+            ["recall-error", "--for", "opencode"],
+            {{ cwd: info?.cwd || ctx.location?.directory || process.cwd(), sessionID: sid, error: err }},
+            4000,
+          );
+          if (out) {{
+            const prev = pending.get(sid);
+            pending.set(sid, prev ? `${{prev}}\n\n${{out}}` : out);
+          }}
+        }}),
+      );
     }}
 
     if (ctx.event?.subscribe) {{
       (async () => {{
         try {{
           for await (const event of ctx.event.subscribe({{
-            types: ["session.idle", "session.deleted"],
+            types: [
+              "session.execution.succeeded",
+              "session.execution.failed",
+              "session.execution.interrupted",
+              "session.idle",
+              "session.deleted",
+              "location.shutdown",
+            ],
+            signal: controller.signal,
           }})) {{
+            if (controller.signal.aborted) break;
+            if (event.type === "location.shutdown") {{
+              for (const [sid, info] of dirs.entries()) {{
+                runCal(
+                  ["session-end", "--for", "opencode"],
+                  {{ cwd: info?.cwd || ctx.location?.directory || process.cwd(), sessionID: sid }},
+                  3000,
+                );
+              }}
+              dirs.clear();
+              continue;
+            }}
             const sid = event?.data?.sessionID;
             if (!sid) continue;
             const info = dirs.get(sid);
             runCal(
               ["session-end", "--for", "opencode"],
-              {{ cwd: info?.cwd || process.cwd(), sessionID: sid }},
+              {{ cwd: info?.cwd || ctx.location?.directory || process.cwd(), sessionID: sid }},
               3000,
             );
             if (event.type === "session.deleted") {{
@@ -4077,6 +4110,18 @@ export default {{
         }} catch {{}}
       }})();
     }}
+
+    return async () => {{
+      controller.abort();
+      injected.clear();
+      pending.clear();
+      dirs.clear();
+      for (const reg of registrations) {{
+        try {{
+          await reg?.dispose?.();
+        }} catch {{}}
+      }}
+    }};
   }},
 }};
 "#
